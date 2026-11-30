@@ -543,7 +543,7 @@ def build_report_docx(ctx: dict, lang: str = "vi") -> bytes:
     rows_cv = []
     for _, r in ft.iterrows():
         rows_cv.append([
-            str(r["Mô hình"]), f"{r['Nugget']:.4g}", f"{r['Sill']:.4g}", f"{r['Range']:.1f}",
+            str(r["Mô hình"]), f"{r['Nugget']:.4g}", f"{r['Sill']:.4g}", (f"{r['Range']:.1f}" if np.isfinite(r["Range"]) else "N/A"),
             f"{r['Nugget/Sill (%)']:.1f}%", f"{r['R²']:.3f}", f"{r['CV RMSE']:.4g}", f"{r['MSDR']:.3f}",
         ])
     _add_table(doc, hdr_show, rows_cv)
@@ -617,11 +617,17 @@ def build_report_docx(ctx: dict, lang: str = "vi") -> bytes:
     bullets = []
     if lang == "vi":
         dep_txt = "mạnh (<25%)" if ns_ratio < 25 else ("trung bình (25–75%)" if ns_ratio <= 75 else "yếu (>75%)")
-        bullets.append(
-            f"Cấu trúc không gian: Mô hình {best_row['Mô hình']} đạt hiệu năng dự báo tốt nhất "
-            f"(CV RMSE = {best_row['CV RMSE']:.4g}, MSDR = {msdr:.3f}). Tỉ lệ Nugget/Sill = {ns_ratio:.1f}% "
-            f"cho thấy tính phụ thuộc không gian ở mức {dep_txt}."
-        )
+        if best_row["Mô hình"] == "Pure Nugget":
+            bullets.append(
+                f"Cấu trúc không gian: Pure Nugget được chọn làm mô hình cơ sở (CV RMSE = {best_row['CV RMSE']:.4g}). "
+                "Các mô hình cấu trúc không cải thiện đủ năng lực dự báo so với mô hình cơ sở; vì vậy chưa có bằng chứng đáng tin cậy về tính liên tục không gian trong phạm vi dữ liệu và cấu hình phân tích hiện tại. Range không được xác định."
+            )
+        else:
+            bullets.append(
+                f"Cấu trúc không gian: Mô hình {best_row['Mô hình']} được chấp nhận sau khi cải thiện so với Pure Nugget "
+                f"(CV RMSE = {best_row['CV RMSE']:.4g}, MSDR = {msdr:.3f}). Tỉ lệ Nugget/Sill = {ns_ratio:.1f}% "
+                f"cho thấy tính phụ thuộc không gian ở mức {dep_txt}."
+            )
         if aniso is not None and aniso["ratio"] >= 1.3:
             bullets.append(
                 f"Dị hướng trầm tích: Tỉ số dị hướng {aniso['ratio']:.2f} theo phương {aniso['azimuth']}° "
@@ -635,11 +641,17 @@ def build_report_docx(ctx: dict, lang: str = "vi") -> bytes:
             )
     else:
         dep_txt = "strong (<25%)" if ns_ratio < 25 else ("moderate (25–75%)" if ns_ratio <= 75 else "weak (>75%)")
-        bullets.append(
-            f"Spatial Continuity: The {best_row['Mô hình']} model achieved the best cross-validation performance "
-            f"(CV RMSE = {best_row['CV RMSE']:.4g}, MSDR = {msdr:.3f}). A Nugget/Sill ratio of {ns_ratio:.1f}% "
-            f"indicates {dep_txt} spatial dependence."
-        )
+        if best_row["Mô hình"] == "Pure Nugget":
+            bullets.append(
+                f"Spatial Structure: Pure Nugget was retained as the baseline model (CV RMSE = {best_row['CV RMSE']:.4g}). "
+                "The structural models did not provide sufficient predictive improvement over the baseline; therefore, the current data and analysis settings do not provide reliable evidence of spatial continuity. Range is not defined."
+            )
+        else:
+            bullets.append(
+                f"Spatial Continuity: The {best_row['Mô hình']} model was accepted after improving on the Pure Nugget baseline "
+                f"(CV RMSE = {best_row['CV RMSE']:.4g}, MSDR = {msdr:.3f}). A Nugget/Sill ratio of {ns_ratio:.1f}% "
+                f"indicates {dep_txt} spatial dependence."
+            )
         if aniso is not None and aniso["ratio"] >= 1.3:
             bullets.append(
                 f"Sedimentary Anisotropy: An anisotropy ratio of {aniso['ratio']:.2f} along azimuth {aniso['azimuth']}° "

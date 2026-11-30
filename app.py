@@ -27,20 +27,11 @@ TRANSFORM_LABEL = {
 # ---------------------------------------------------------------- cache các phép tính nặng
 @st.cache_data(show_spinner=False)
 def run_fit_and_cv(xy, z, lags, gam, counts, max_dist, neighbors, az=0.0, aniso_ratio=1.0):
-    rows, params, cvs = [], {}, {}
-    for name in gc.MODELS:
-        p = gc.fit_model(name, lags, gam, counts, max_dist)
-        if p is None:
-            continue
-        met = gc.fit_metrics(name, p, lags, gam, counts)
-        pred, var, cv = gc.cross_validation(xy, z, name, p, neighbors, az, aniso_ratio)
-        params[name], cvs[name] = p, (pred, var)
-        rows.append({"Mô hình": name, **met, **cv})
-    tab = pd.DataFrame(rows)
-    if not tab.empty:
-        tab["|MSDR-1|"] = (tab["MSDR"] - 1.0).abs()
-        tab = tab.sort_values(["CV RMSE", "|MSDR-1|"]).reset_index(drop=True)
-    return tab, params, cvs
+    return gc.fit_and_validate_models(
+        xy, z, lags, gam, counts, max_dist, neighbors,
+        azimuth_deg=az, aniso_ratio=aniso_ratio,
+        minimum_cv_improvement=0.01,
+    )
 
 
 @st.cache_data(show_spinner=False)
@@ -244,14 +235,18 @@ if mode == "1D":
         if fit_tab.empty:
             st.error("Không khớp được mô hình nào.")
             st.stop()
-        best = fit_tab.loc[0, "Mô hình"]
-        st.markdown(f"🏆 **Mô hình đề xuất (1D): {best}** (CV RMSE thấp nhất; MSDR ≈ 1 là tốt)")
+        best = str(fit_tab.loc[fit_tab["Đề xuất"] == "CÓ", "Mô hình"].iloc[0])
+        st.markdown(f"🏆 **Mô hình đề xuất (1D): {best}**")
+        if best == "Pure Nugget":
+            st.warning("Không tìm thấy mô hình có cấu trúc không gian cải thiện CV RMSE ít nhất 1% so với Pure Nugget. Không nên diễn giải Range hoặc khẳng định có tính liên tục không gian.")
+        else:
+            st.success("Mô hình cấu trúc được chấp nhận vì cải thiện CV RMSE so với Pure Nugget và Range đạt điều kiện nhận dạng.")
         show = fit_tab.drop(columns=["|MSDR-1|"]).set_index("Mô hình")
         st.dataframe(show.style.format({
             "Nugget": "{:.4g}", "Partial sill": "{:.4g}", "Sill": "{:.4g}", "Range": "{:.2f}",
-            "Nugget/Sill (%)": "{:.1f}", "R²": "{:.3f}", "RSS": "{:.4g}", "Cressie WLS": "{:.4g}",
+            "Nugget/Sill (%)": "{:.1f}", "R²": "{:.3f}", "RSS": "{:.4g}", "WLS": "{:.4g}", "Variogram RMSE": "{:.4g}", "AIC": "{:.3f}", "BIC": "{:.3f}",
             "CV ME": "{:.4g}", "CV RMSE": "{:.4g}", "CV MAE": "{:.4g}", "MSDR": "{:.3f}", "CV R²": "{:.3f}",
-        }), width="stretch")
+        }, na_rep="N/A"), width="stretch")
 
         model = st.selectbox("Chọn mô hình dùng cho Kriging 1D", list(show.index), index=list(show.index).index(best))
         cL, cR = st.columns(2)
@@ -478,7 +473,7 @@ with tabs[2]:
         az = ac1.slider("Góc phương vị chính (Azimuth °, 0=Bắc, 90=Đông)", 0, 175, 45, step=5)
         tol = ac2.slider("Dung sai góc (±°)", 10, 45, 22, step=1)
         bw = ac3.number_input("Bandwidth (0 = không giới hạn)", value=0.0, min_value=0.0, step=100.0)
-        aniso_mod = ac4.selectbox("Mô hình khớp dị hướng", list(gc.MODELS), index=0)
+        aniso_mod = ac4.selectbox("Mô hình khớp dị hướng", list(gc.STRUCTURAL_MODELS), index=0)
 
         ml, mg, mc = gc.directional_variogram(xy, z, az, tol, n_lags, max_dist, bw if bw > 0 else None, max(3, min_pairs // 2))
         nl, ng, nc = gc.directional_variogram(xy, z, (az + 90) % 180, tol, n_lags, max_dist, bw if bw > 0 else None, max(3, min_pairs // 2))
@@ -528,7 +523,7 @@ with tabs[2]:
             dz_tol = vc1.number_input("Dung sai đứng cho phương ngang (|Δz|)", value=float(round(z_span * 0.25, 2)), min_value=0.01)
             dxy_tol = vc2.number_input("Dung sai ngang cho phương đứng (h_xy)", value=float(round(diag * 0.25, 1)), min_value=0.1)
             n_lags_v = vc3.slider("Số lag đứng", 4, 25, 10)
-            mod_3d = vc4.selectbox("Mô hình khớp 3D", list(gc.MODELS), index=0)
+            mod_3d = vc4.selectbox("Mô hình khớp 3D", list(gc.STRUCTURAL_MODELS), index=0)
 
             res3d = gc.variogram_3d(xyz_3d, z_3d, n_lags_h=n_lags, max_dist_h=max_dist,
                                     dz_tol=dz_tol, n_lags_v=n_lags_v, dxy_tol=dxy_tol, min_pairs=3)
@@ -565,14 +560,18 @@ with tabs[3]:
     if fit_tab.empty:
         st.error("Không khớp được mô hình nào.")
         st.stop()
-    best = fit_tab.loc[0, "Mô hình"]
-    st.markdown(f"🏆 **Mô hình đề xuất: {best}** (CV RMSE thấp nhất; MSDR ≈ 1 là tốt)")
+    best = str(fit_tab.loc[fit_tab["Đề xuất"] == "CÓ", "Mô hình"].iloc[0])
+    st.markdown(f"🏆 **Mô hình đề xuất: {best}**")
+    if best == "Pure Nugget":
+        st.warning("Các mô hình có cấu trúc không cải thiện CV RMSE ít nhất 1% so với Pure Nugget hoặc Range chưa được nhận dạng đủ tin cậy. Kết quả hiện tại không cung cấp bằng chứng đủ mạnh về tính liên tục không gian.")
+    else:
+        st.success("Mô hình cấu trúc được chấp nhận vì cải thiện CV RMSE so với Pure Nugget và Range đạt điều kiện nhận dạng.")
     show = fit_tab.drop(columns=["|MSDR-1|"]).set_index("Mô hình")
     st.dataframe(show.style.format({
         "Nugget": "{:.4g}", "Partial sill": "{:.4g}", "Sill": "{:.4g}", "Range": "{:.1f}",
-        "Nugget/Sill (%)": "{:.1f}", "R²": "{:.3f}", "RSS": "{:.4g}", "Cressie WLS": "{:.4g}",
+        "Nugget/Sill (%)": "{:.1f}", "R²": "{:.3f}", "RSS": "{:.4g}", "WLS": "{:.4g}", "Variogram RMSE": "{:.4g}", "AIC": "{:.3f}", "BIC": "{:.3f}",
         "CV ME": "{:.4g}", "CV RMSE": "{:.4g}", "CV MAE": "{:.4g}", "MSDR": "{:.3f}", "CV R²": "{:.3f}",
-    }), width="stretch")
+    }, na_rep="N/A"), width="stretch")
 
     model = st.selectbox("Chọn mô hình dùng cho Kriging & SGS", list(show.index), index=list(show.index).index(best))
     c_left, c_right = st.columns(2)
@@ -595,18 +594,19 @@ with tabs[3]:
 # TAB 5: ORDINARY KRIGING
 with tabs[4]:
     p = tuple(float(v) for v in fit_params[model])
-    st.write(f"Mô hình: **{model}** | Nugget={p[0]:.4g}, Partial sill={p[1]:.4g}, Range={p[2]:.1f} | "
+    range_text = f"{p[2]:.1f}" if np.isfinite(p[2]) else "Không xác định (Pure Nugget)"
+    st.write(f"Mô hình: **{model}** | Nugget={p[0]:.4g}, Partial sill={p[1]:.4g}, Range={range_text} | "
              f"Dị hướng: Azimuth={az_use}°, Ratio={ar_use:.2f}")
     c1, c2, c3, c4 = st.columns(4)
     nx = c1.slider("Số ô X", 20, 150, 70)
     ny = c2.slider("Số ô Y", 20, 150, 70)
     pad = c3.slider("Mở rộng biên (%)", 0, 30, 0) / 100
-    use_mask = c4.checkbox("Ẩn ô xa mẫu hơn Range", value=True)
+    use_mask = c4.checkbox("Ẩn ô xa mẫu hơn Range", value=(model != "Pure Nugget"), disabled=(model == "Pure Nugget"))
 
     if st.button("▶️ Chạy Ordinary Kriging", type="primary"):
         with st.spinner("Đang nội suy Ordinary Kriging…"):
             gx, gy, E_tr, V = run_kriging(xy, z, model, p, nx, ny, pad, neighbors,
-                                          p[2] if use_mask else None, az_use, ar_use)
+                                          p[2] if (use_mask and np.isfinite(p[2])) else None, az_use, ar_use)
             E_orig = tr.inverse(E_tr, V if tname == "log" else None)
         st.session_state["krig"] = dict(gx=gx, gy=gy, E=E_orig, V=V, model=model)
 

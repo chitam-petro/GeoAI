@@ -584,65 +584,149 @@ def transform_anisotropy_coords(xy, azimuth_deg=0.0, aniso_ratio=1.0):
 # 5. MÔ HÌNH VARIOGRAM & KHỚP WLS
 # =====================================================================
 def _sph(h, c0, c, a):
-    r = np.minimum(h / a, 1.0)
+    h = np.asarray(h, dtype=float)
+    r = np.minimum(np.maximum(h, 0.0) / max(float(a), 1e-12), 1.0)
     return c0 + c * (1.5 * r - 0.5 * r ** 3)
 
 
 def _exp(h, c0, c, a):
-    return c0 + c * (1.0 - np.exp(-3.0 * h / a))
+    h = np.asarray(h, dtype=float)
+    return c0 + c * (1.0 - np.exp(-3.0 * np.maximum(h, 0.0) / max(float(a), 1e-12)))
 
 
 def _gau(h, c0, c, a):
-    return c0 + c * (1.0 - np.exp(-3.0 * (h / a) ** 2))
+    h = np.asarray(h, dtype=float)
+    return c0 + c * (1.0 - np.exp(-3.0 * (np.maximum(h, 0.0) / max(float(a), 1e-12)) ** 2))
 
 
-MODELS = {"Spherical": _sph, "Exponential": _exp, "Gaussian": _gau}
+def _pure_nugget(h, c0, c=0.0, a=np.nan):
+    """Pure Nugget: semivariance is constant for every non-zero separation."""
+    h = np.asarray(h, dtype=float)
+    return np.full_like(h, float(c0), dtype=float)
+
+
+STRUCTURAL_MODELS = {
+    "Spherical": _sph,
+    "Exponential": _exp,
+    "Gaussian": _gau,
+}
+MODELS = {"Pure Nugget": _pure_nugget, **STRUCTURAL_MODELS}
 
 
 def gamma_model(name, params, h):
-    h = np.asarray(h, float)
-    return np.where(h > 0, MODELS[name](h, *params), 0.0)
+    h = np.asarray(h, dtype=float)
+    if name not in MODELS:
+        raise ValueError(f"Unknown variogram model: {name}")
+    if name == "Pure Nugget":
+        return np.where(h > 0.0, float(params[0]), 0.0)
+    return np.where(h > 0.0, MODELS[name](h, *params), 0.0)
 
 
 def fit_model(name, lags, gam, counts, max_dist):
-    if len(lags) < 3:
+    """Fit a variogram model by pair-count weighted least squares.
+
+    Parameter convention is kept compatible with the existing application:
+    (nugget, partial_sill, practical_range). Pure Nugget uses
+    (total_sill, 0, NaN), so callers can keep using params[0:3].
+    """
+    h = np.asarray(lags, dtype=float)
+    g = np.asarray(gam, dtype=float)
+    n_pairs = np.asarray(counts, dtype=float)
+    valid = np.isfinite(h) & np.isfinite(g) & np.isfinite(n_pairs) & (h > 0) & (n_pairs > 0)
+    h, g, n_pairs = h[valid], g[valid], n_pairs[valid]
+    if len(h) < 3 or not np.isfinite(max_dist) or max_dist <= 0:
         return None
-    f = MODELS[name]
-    gmax = float(np.max(gam))
-    if gmax <= 0:
+    if np.any(g < 0):
         return None
+
+    # Pure Nugget is the explicit no-spatial-structure reference model.
+    nugget_level = float(np.average(g, weights=n_pairs))
+    if not np.isfinite(nugget_level) or nugget_level <= 0:
+        nugget_level = max(float(np.var(g)), 1e-12)
+    if name == "Pure Nugget":
+        return (nugget_level, 0.0, float("nan"))
+    if name not in STRUCTURAL_MODELS:
+        raise ValueError(f"Unknown variogram model: {name}")
+
+    f = STRUCTURAL_MODELS[name]
+    gmax = max(float(np.max(g)), float(np.average(g, weights=n_pairs)), 1e-12)
+    min_h = max(float(np.min(h[h > 0])) * 0.05, 1e-9)
+    max_h = max(float(np.max(h)), float(max_dist))
+    sigma = 1.0 / np.sqrt(np.maximum(n_pairs, 1.0))
     best, best_cost = None, np.inf
-    sigma = 1.0 / np.sqrt(np.maximum(counts, 1))
-    for a0 in (0.2, 0.5, 0.8):
-        c00 = min(gam[0] * 0.5, gmax)
-        p0 = [c00, max(float(np.mean(gam[-max(2, len(gam) // 3):])) - c00, 1e-6 * gmax), a0 * max_dist]
-        try:
-            p, _ = curve_fit(
-                f, lags, gam, p0=p0, sigma=sigma,
-                bounds=([0, 1e-9 * gmax, max_dist / 1000.0], [2 * gmax, 3 * gmax, 3 * max_dist]),
-                maxfev=20000,
-            )
-            cost = float(np.sum(((gam - f(lags, *p)) / sigma) ** 2))
-            if cost < best_cost:
-                best, best_cost = p, cost
-        except Exception:
-            continue
-    return best
+
+    for nugget_fraction in (0.0, 0.15, 0.35, 0.60):
+        c0 = min(max(nugget_fraction * float(np.min(g)), 0.0), 0.95 * gmax)
+        partial0 = max(float(np.average(g, weights=n_pairs)) - c0, 0.05 * gmax, 1e-10)
+        for range_fraction in (0.20, 0.45, 0.75, 1.10):
+            p0 = [c0, partial0, min(max(range_fraction * max_h, min_h * 1.01), 2.9 * max_h)]
+            try:
+                p, _ = curve_fit(
+                    f, h, g, p0=p0, sigma=sigma,
+                    bounds=([0.0, 1e-10 * gmax, min_h],
+                            [3.0 * gmax, 5.0 * gmax, 3.0 * max_h]),
+                    maxfev=30000,
+                )
+                cost = float(np.sum(n_pairs * (g - f(h, *p)) ** 2))
+                if np.isfinite(cost) and cost < best_cost:
+                    best, best_cost = p, cost
+            except (RuntimeError, ValueError, FloatingPointError):
+                continue
+
+    if best is None:
+        return None
+    return tuple(float(v) for v in best)
 
 
 def fit_metrics(name, params, lags, gam, counts):
-    pred = MODELS[name](lags, *params)
-    rss = float(np.sum((gam - pred) ** 2))
-    denom = float(np.sum((gam - gam.mean()) ** 2))
+    h = np.asarray(lags, dtype=float)
+    g = np.asarray(gam, dtype=float)
+    n_pairs = np.asarray(counts, dtype=float)
+    pred = MODELS[name](h, *params)
+    residual = g - pred
+    rss = float(np.sum(residual ** 2))
+    wss = float(np.sum(n_pairs * residual ** 2))
+    denom = float(np.sum((g - np.mean(g)) ** 2))
     r2 = 1.0 - rss / denom if denom > 0 else np.nan
-    cressie = float(np.sum(counts * ((gam - pred) / np.maximum(pred, 1e-12)) ** 2))
-    c0, c, a = params
-    ratio = c0 / (c0 + c) * 100.0
-    dep = "Mạnh" if ratio < 25 else ("Trung bình" if ratio <= 75 else "Yếu")
+    rmse = float(np.sqrt(np.mean(residual ** 2)))
+    n = max(len(g), 1)
+    k = 1 if name == "Pure Nugget" else 3
+    safe_wss = max(wss / n, 1e-30)
+    aic = float(n * np.log(safe_wss) + 2 * k)
+    bic = float(n * np.log(safe_wss) + k * np.log(n))
+
+    if name == "Pure Nugget":
+        c0, c, a = float(params[0]), 0.0, float("nan")
+        ratio = 100.0
+        range_reliable = False
+        dependency = "Không phát hiện cấu trúc không gian (Pure Nugget)"
+    else:
+        c0, c, a = map(float, params)
+        sill = c0 + c
+        ratio = c0 / sill * 100.0 if sill > 0 else 100.0
+        # A practical range is weakly identified if structure is negligible or
+        # the fitted range lies well beyond the sampled lag support.
+        range_reliable = bool(
+            (c / sill >= 0.05)
+            and (a >= float(np.min(h)))
+            and (a <= 1.5 * float(np.max(h)))
+        ) if sill > 0 else False
+        dependency = "Mạnh" if ratio < 25 else ("Trung bình" if ratio <= 75 else "Yếu")
+
     return {
-        "Nugget": float(c0), "Partial sill": float(c), "Sill": float(c0 + c), "Range": float(a),
-        "Nugget/Sill (%)": float(ratio), "Phụ thuộc không gian": dep,
-        "R²": float(r2), "RSS": rss, "Cressie WLS": cressie,
+        "Nugget": c0,
+        "Partial sill": c,
+        "Sill": c0 + c,
+        "Range": a,
+        "Nugget/Sill (%)": ratio,
+        "Phụ thuộc không gian": dependency,
+        "R²": float(r2),
+        "RSS": rss,
+        "WLS": wss,
+        "Variogram RMSE": rmse,
+        "AIC": aic,
+        "BIC": bic,
+        "Range đáng tin cậy": range_reliable,
     }
 
 
@@ -743,6 +827,60 @@ def cross_validation(xy, z, model, params, neighbors=None, azimuth_deg=0.0, anis
         "CV R²": float(r ** 2),
     }
     return pred, np.maximum(var, 0.0), metrics
+
+
+def fit_and_validate_models(xy, z, lags, gam, counts, max_dist, neighbors=None,
+                            azimuth_deg=0.0, aniso_ratio=1.0,
+                            minimum_cv_improvement=0.01):
+    """Fit candidate variograms and select only against a Pure Nugget baseline.
+
+    A structural model is recommended only when its LOO CV RMSE improves on
+    Pure Nugget by the configured relative threshold and its range is
+    identifiable from the sampled lag support.
+    """
+    rows, params, cvs = [], {}, {}
+    for name in MODELS:
+        p = fit_model(name, lags, gam, counts, max_dist)
+        if p is None:
+            continue
+        fit = fit_metrics(name, p, lags, gam, counts)
+        pred, var, cv = cross_validation(
+            xy, z, name, p, neighbors, azimuth_deg, aniso_ratio
+        )
+        params[name] = p
+        cvs[name] = (pred, var)
+        rows.append({"Mô hình": name, **fit, **cv})
+
+    tab = pd.DataFrame(rows)
+    if tab.empty or "Pure Nugget" not in params:
+        return pd.DataFrame(), params, cvs
+
+    pure_row = tab.loc[tab["Mô hình"] == "Pure Nugget"]
+    pure_rmse = float(pure_row.iloc[0]["CV RMSE"])
+    tab["|MSDR-1|"] = (tab["MSDR"] - 1.0).abs()
+    tab["CV Skill vs Pure Nugget (%)"] = 100.0 * (
+        1.0 - tab["CV RMSE"] / max(pure_rmse, 1e-12)
+    )
+
+    structural = tab[
+        (tab["Mô hình"] != "Pure Nugget")
+        & tab["Range đáng tin cậy"].astype(bool)
+    ]
+    recommended = "Pure Nugget"
+    if not structural.empty:
+        candidate = structural.sort_values(
+            ["CV RMSE", "|MSDR-1|"], ascending=[True, True]
+        ).iloc[0]
+        if float(candidate["CV RMSE"]) < pure_rmse * (1.0 - minimum_cv_improvement):
+            recommended = str(candidate["Mô hình"])
+
+    tab["Đề xuất"] = np.where(tab["Mô hình"] == recommended, "CÓ", "")
+    tab["CV RMSE Pure Nugget"] = pure_rmse
+    tab = tab.sort_values(
+        ["Đề xuất", "CV RMSE", "|MSDR-1|"],
+        ascending=[False, True, True],
+    ).reset_index(drop=True)
+    return tab, params, cvs
 
 
 # =====================================================================
