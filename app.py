@@ -24,13 +24,13 @@ TRANSFORM_LABEL = {
 }
 
 COLORSCALES_3D = [
-    "Viridis", "Turbo", "Plasma", "Inferno", "Jet", "Portland", "Cividis", "RdYlBu_r", "Spectral_r"
+    "Jet", "Turbo", "Viridis", "Plasma", "Inferno", "Portland", "Cividis", "RdYlBu_r", "Spectral_r"
 ]
 
 LIGHTING_PRESETS = {
-    "Địa chất tiêu chuẩn": dict(ambient=0.55, diffuse=0.80, specular=0.35, roughness=0.45, fresnel=0.25),
-    "Tương phản nổi khối": dict(ambient=0.35, diffuse=0.92, specular=0.65, roughness=0.25, fresnel=0.45),
-    "Mềm dịu": dict(ambient=0.75, diffuse=0.65, specular=0.15, roughness=0.70, fresnel=0.10),
+    "Nổi khối sắc nét (giống mẫu)": dict(ambient=0.48, diffuse=0.88, specular=0.50, roughness=0.35, fresnel=0.30),
+    "Tương phản cao": dict(ambient=0.35, diffuse=0.94, specular=0.65, roughness=0.25, fresnel=0.45),
+    "Mềm dịu": dict(ambient=0.72, diffuse=0.68, specular=0.18, roughness=0.68, fresnel=0.12),
 }
 
 CAMERA_PRESETS = {
@@ -933,7 +933,7 @@ with tabs[7]:
                             "azimuth": az_3d, "h_ratio": h_ratio_3d,
                             "v_ratio": vertical_ratio, "neighbors": neighbors_3d,
                             "cv3d": {"obs": tr_3d_ok.y, "pred": pred_cv3, "var": var_cv3, "metrics": metrics_cv3},
-                            "colorscale": "Viridis",
+                            "colorscale": "Jet",
                             "reverse_depth": depth_axis_default,
                             "slice_idx": len(gz3) // 2,
                         }
@@ -962,13 +962,18 @@ with tabs[7]:
                 c_m5.metric("Skill vs Pure Nugget", f"{m3['CV Skill vs Pure Nugget (%)']:+.1f}%")
 
             st.divider()
-            st.markdown("#### 3. Trực quan hóa Thể tích 3D (Isosurface nhiều lớp & Volume bán trong suốt)")
+            st.markdown("#### 3. Trực quan hóa 3D (Bề mặt nổi khối có đường đồng mức, Isosurface nhiều lớp & Volume bán trong suốt)")
 
-            # Bảng điều khiển hiển thị 3D: kiểu dựng, thang màu, ánh sáng, camera, tỉ lệ Z
+            # Bảng điều khiển hiển thị 3D: kiểu dựng, thang màu, ánh sáng, camera, nền tối
             ctl1, ctl2, ctl3, ctl4 = st.columns(4)
             render_mode = ctl1.selectbox(
                 "Kiểu dựng 3D",
-                ["Isosurface nhiều lớp", "Volume bán trong suốt", "Kết hợp Volume + Isosurface"],
+                [
+                    "Bề mặt 3D nổi khối (Surface + Contour)",
+                    "Isosurface nhiều lớp",
+                    "Volume bán trong suốt",
+                    "Kết hợp Volume + Isosurface",
+                ],
                 index=0, key="k3d_render_mode",
             )
             colorscale_3d = ctl2.selectbox("Thang màu", COLORSCALES_3D, index=0, key="k3d_cmap")
@@ -976,26 +981,50 @@ with tabs[7]:
             camera_name = ctl4.selectbox("Góc camera", list(CAMERA_PRESETS.keys()), index=0, key="k3d_cam")
 
             opt1, opt2, opt3, opt4, opt5 = st.columns(5)
-            n_iso = opt1.slider("Số lớp Isosurface / Mặt", 3, 18, 7 if "Isosurface" in render_mode else 14, key="k3d_niso")
-            vol_opacity = opt2.slider("Độ mờ (Opacity)", 0.05, 0.90, 0.45 if render_mode == "Isosurface nhiều lớp" else 0.16, 0.05, key="k3d_opac")
-            z_exag = opt3.slider("Tỉ lệ hiển thị trục Z", 0.2, 2.0, 0.65, 0.05, key="k3d_zscale")
-            reverse_depth = opt4.checkbox("Đảo trục Z (độ sâu)", value=depth_axis_default, key="k3d_revz")
-            show_slice_in_3d = opt5.checkbox("Hiện mặt cắt Z trong 3D", value=True, key="k3d_show_slice")
+            dark_theme_3d = opt1.checkbox("Nền tối nổi khối (Dark 3D)", value=True, key="k3d_dark_theme")
+            n_iso = opt2.slider(
+                "Số mức đường đồng mức / lớp mặt", 4, 20,
+                10 if render_mode.startswith("Bề mặt") else (7 if "Isosurface" in render_mode else 14),
+                key="k3d_niso",
+            )
+            vol_opacity = opt3.slider(
+                "Độ mờ (Opacity)", 0.05, 1.00,
+                1.00 if render_mode.startswith("Bề mặt") else (0.50 if render_mode == "Isosurface nhiều lớp" else 0.16),
+                0.05, key="k3d_opac",
+            )
+            z_exag = opt4.slider("Tỉ lệ hiển thị trục Z", 0.25, 2.0, 0.72, 0.05, key="k3d_zscale")
+            reverse_depth = opt5.checkbox(
+                "Đảo trục Z (độ sâu)",
+                value=(False if render_mode.startswith("Bề mặt") else depth_axis_default),
+                key="k3d_revz",
+            )
 
             finite_vals = est3[np.isfinite(est3)]
             p_lo, p_hi = st.slider(
                 f"Ngưỡng hiển thị giá trị {vcol} (theo phân vị %)",
-                0, 100, (10, 95), key="k3d_pct_range",
+                0, 100, (2, 98) if render_mode.startswith("Bề mặt") else (10, 95),
+                key="k3d_pct_range",
             )
             lo3 = float(np.nanpercentile(finite_vals, p_lo))
             hi3 = float(np.nanpercentile(finite_vals, p_hi))
             if hi3 <= lo3:
                 hi3 = lo3 + 1e-9
 
-            slice_idx = st.slider(
-                f"Chọn lớp lát cắt ngang {z_name} (Z = {gz3[len(gz3)//2]:.4g} mặc định)",
+            sl_top1, sl_top2 = st.columns([2.2, 1.0])
+            slice_idx = sl_top1.slider(
+                f"Chọn lớp lát cắt ngang {z_name}",
                 0, len(gz3) - 1, len(gz3) // 2, key="k3d_slice_idx",
             )
+            if render_mode.startswith("Bề mặt"):
+                surface_src = sl_top2.radio(
+                    "Nguồn bề mặt 3D",
+                    ["Lát cắt Z đang chọn", "Trung bình toàn khối theo Z"],
+                    horizontal=False, key="k3d_surf_src",
+                )
+                show_slice_in_3d = False
+            else:
+                surface_src = "Lát cắt Z đang chọn"
+                show_slice_in_3d = sl_top2.checkbox("Hiện mặt cắt Z trong 3D", value=False, key="k3d_show_slice")
 
             # Cập nhật lại session_state để báo cáo Word lấy đúng cấu hình người dùng đang xem
             k3["colorscale"] = colorscale_3d
@@ -1003,82 +1032,138 @@ with tabs[7]:
             k3["isomax"] = hi3
             k3["reverse_depth"] = reverse_depth
             k3["slice_idx"] = slice_idx
+            k3["dark_theme"] = dark_theme_3d
+            k3["render_mode"] = render_mode
+            k3["surface_src"] = surface_src
 
             lighting_cfg = LIGHTING_PRESETS[lighting_name]
-            light_pos = dict(x=100, y=200, z=300)
+            light_pos = dict(x=120, y=180, z=320)
             fig_3d = go.Figure()
 
-            common_kw = dict(
-                x=XX3.ravel(), y=YY3.ravel(), z=ZZ3.ravel(), value=est3.ravel(),
-                isomin=lo3, isomax=hi3, colorscale=colorscale_3d,
-                colorbar=dict(title=vcol, thickness=18, len=0.78),
-                caps=dict(x_show=False, y_show=False, z_show=False),
-                lighting=lighting_cfg, lightposition=light_pos,
-            )
-
-            if render_mode == "Isosurface nhiều lớp":
-                fig_3d.add_trace(go.Isosurface(
-                    **common_kw, opacity=vol_opacity, surface_count=n_iso,
-                    name=f"Isosurface – {vcol}",
-                ))
-            elif render_mode == "Volume bán trong suốt":
-                fig_3d.add_trace(go.Volume(
-                    **common_kw, opacity=vol_opacity, surface_count=n_iso,
-                    name=f"Volume – {vcol}",
-                ))
-            else:
-                fig_3d.add_trace(go.Volume(
-                    **common_kw, opacity=min(vol_opacity, 0.14), surface_count=max(n_iso, 12),
-                    showscale=False, name=f"Volume – {vcol}",
-                ))
-                fig_3d.add_trace(go.Isosurface(
-                    **common_kw, opacity=max(vol_opacity, 0.45), surface_count=min(n_iso, 6),
-                    name=f"Isosurface – {vcol}",
-                ))
-
-            # Tùy chọn hiển thị mặt phẳng lát cắt ngang XY tại Z đang chọn ngay trong không gian 3D
-            if show_slice_in_3d:
-                XX_sl, YY_sl = np.meshgrid(gx3, gy3, indexing="xy")
-                ZZ_sl = np.full_like(XX_sl, gz3[slice_idx])
+            if render_mode.startswith("Bề mặt"):
+                surf_vals = est3[:, :, slice_idx] if surface_src == "Lát cắt Z đang chọn" else np.nanmean(est3, axis=2)
+                c_step = max((hi3 - lo3) / max(int(n_iso), 2), 1e-9)
                 fig_3d.add_trace(go.Surface(
-                    x=XX_sl, y=YY_sl, z=ZZ_sl,
-                    surfacecolor=est3[:, :, slice_idx],
+                    x=gx3, y=gy3, z=surf_vals,
+                    surfacecolor=surf_vals,
                     colorscale=colorscale_3d, cmin=lo3, cmax=hi3,
-                    opacity=0.88, showscale=False,
-                    name=f"Lát cắt {z_name}={gz3[slice_idx]:.4g}",
+                    opacity=vol_opacity,
+                    lighting=lighting_cfg, lightposition=light_pos,
+                    contours=dict(
+                        z=dict(
+                            show=True,
+                            start=lo3,
+                            end=hi3,
+                            size=c_step,
+                            usecolormap=False,
+                            color="rgba(40, 40, 40, 0.85)",
+                            width=1,
+                            highlight=True,
+                            highlightcolor="rgba(255, 255, 255, 0.7)",
+                            project=dict(z=True),
+                        ),
+                    ),
+                    colorbar=dict(
+                        title=dict(text=vcol, font=dict(color="#cbd5e1" if dark_theme_3d else "#1e293b")),
+                        tickfont=dict(color="#cbd5e1" if dark_theme_3d else "#1e293b"),
+                        thickness=18, len=0.78,
+                    ),
+                    hovertemplate=f"{xcol}=%{{x:.2f}}<br>{ycol}=%{{y:.2f}}<br>{vcol}=%{{z:.4g}}<extra></extra>",
+                    name=f"Bề mặt 3D – {vcol}",
                 ))
+                z_axis_title_3d = vcol
+                z_axis_autorange_3d = True
+            else:
+                common_kw = dict(
+                    x=XX3.ravel(), y=YY3.ravel(), z=ZZ3.ravel(), value=est3.ravel(),
+                    isomin=lo3, isomax=hi3, colorscale=colorscale_3d,
+                    colorbar=dict(
+                        title=dict(text=vcol, font=dict(color="#cbd5e1" if dark_theme_3d else "#1e293b")),
+                        tickfont=dict(color="#cbd5e1" if dark_theme_3d else "#1e293b"),
+                        thickness=18, len=0.78,
+                    ),
+                    caps=dict(x_show=False, y_show=False, z_show=False),
+                    lighting=lighting_cfg, lightposition=light_pos,
+                )
+                if render_mode == "Isosurface nhiều lớp":
+                    fig_3d.add_trace(go.Isosurface(
+                        **common_kw, opacity=vol_opacity, surface_count=n_iso,
+                        name=f"Isosurface – {vcol}",
+                    ))
+                elif render_mode == "Volume bán trong suốt":
+                    fig_3d.add_trace(go.Volume(
+                        **common_kw, opacity=vol_opacity, surface_count=n_iso,
+                        name=f"Volume – {vcol}",
+                    ))
+                else:
+                    fig_3d.add_trace(go.Volume(
+                        **common_kw, opacity=min(vol_opacity, 0.14), surface_count=max(n_iso, 12),
+                        showscale=False, name=f"Volume – {vcol}",
+                    ))
+                    fig_3d.add_trace(go.Isosurface(
+                        **common_kw, opacity=max(vol_opacity, 0.45), surface_count=min(n_iso, 6),
+                        name=f"Isosurface – {vcol}",
+                    ))
 
-            # Điểm mẫu đo thực (không thêm giếng giả)
-            fig_3d.add_trace(go.Scatter3d(
-                x=xyz_3d[:, 0], y=xyz_3d[:, 1], z=xyz_3d[:, 2],
-                mode="markers", name=f"Mẫu đo thực (N={len(xyz_3d)})",
-                marker=dict(size=3.8, color="#111111", opacity=0.85,
-                            line=dict(width=0.5, color="white")),
-                text=[f"X={a:.2f}<br>Y={b:.2f}<br>{z_name}={c:.2f}<br>{vcol}={d:.4g}"
-                      for a, b, c, d in zip(xyz_3d[:, 0], xyz_3d[:, 1], xyz_3d[:, 2], values_3d_raw)],
-                hovertemplate="%{text}<extra>Mẫu thực</extra>",
-            ))
+                if show_slice_in_3d:
+                    XX_sl, YY_sl = np.meshgrid(gx3, gy3, indexing="xy")
+                    ZZ_sl = np.full_like(XX_sl, gz3[slice_idx])
+                    fig_3d.add_trace(go.Surface(
+                        x=XX_sl, y=YY_sl, z=ZZ_sl,
+                        surfacecolor=est3[:, :, slice_idx],
+                        colorscale=colorscale_3d, cmin=lo3, cmax=hi3,
+                        opacity=0.88, showscale=False,
+                        name=f"Lát cắt {z_name}={gz3[slice_idx]:.4g}",
+                    ))
+                z_axis_title_3d = z_name
+                z_axis_autorange_3d = "reversed" if reverse_depth else True
 
-            # Tính tỉ lệ khung hộp 3D cân đối để vỉa dầu khí không bị dẹt
+            # Không vẽ các chấm điểm mẫu lên không gian 3D để bề mặt/thể tích sạch và rõ nét
+            bg_hex = "#080d22" if dark_theme_3d else "#ffffff"
+            grid_rgba = "rgba(185, 205, 230, 0.38)" if dark_theme_3d else "rgba(180, 190, 205, 0.65)"
+            tick_hex = "#8fa5c4" if dark_theme_3d else "#334155"
+            title_hex = "#e2e8f0" if dark_theme_3d else "#0f172a"
+
             dx_span = max(float(np.ptp(gx3)), 1e-9)
             dy_span = max(float(np.ptp(gy3)), 1e-9)
             max_xy = max(dx_span, dy_span)
             fig_3d.update_layout(
-                title=f"Mô phỏng 3D ({render_mode}) – {vcol} | Mô hình {k3['model']}",
+                title=dict(
+                    text=f"Mô phỏng 3D ({render_mode}) – {vcol} | {k3['model']}",
+                    font=dict(color=title_hex, size=15),
+                ),
                 height=740,
+                paper_bgcolor=bg_hex,
+                plot_bgcolor=bg_hex,
                 uirevision="krig3d_scene",
                 scene=dict(
-                    xaxis=dict(title=xcol, backgroundcolor="rgb(245,247,250)", gridcolor="rgb(215,222,230)"),
-                    yaxis=dict(title=ycol, backgroundcolor="rgb(245,247,250)", gridcolor="rgb(215,222,230)"),
-                    zaxis=dict(title=z_name, autorange="reversed" if reverse_depth else True,
-                               backgroundcolor="rgb(240,244,248)", gridcolor="rgb(215,222,230)"),
+                    bgcolor=bg_hex,
+                    xaxis=dict(
+                        title=dict(text=xcol, font=dict(color=tick_hex)),
+                        tickfont=dict(color=tick_hex),
+                        backgroundcolor=bg_hex, showbackground=True,
+                        gridcolor=grid_rgba, zerolinecolor=grid_rgba, linecolor=grid_rgba,
+                    ),
+                    yaxis=dict(
+                        title=dict(text=ycol, font=dict(color=tick_hex)),
+                        tickfont=dict(color=tick_hex),
+                        backgroundcolor=bg_hex, showbackground=True,
+                        gridcolor=grid_rgba, zerolinecolor=grid_rgba, linecolor=grid_rgba,
+                    ),
+                    zaxis=dict(
+                        title=dict(text=z_axis_title_3d, font=dict(color=tick_hex)),
+                        tickfont=dict(color=tick_hex),
+                        autorange=z_axis_autorange_3d,
+                        backgroundcolor=bg_hex, showbackground=True,
+                        gridcolor=grid_rgba, zerolinecolor=grid_rgba, linecolor=grid_rgba,
+                    ),
                     aspectmode="manual",
                     aspectratio=dict(x=dx_span / max_xy, y=dy_span / max_xy, z=z_exag),
                     camera=CAMERA_PRESETS[camera_name],
                     dragmode="orbit",
                 ),
                 margin=dict(l=0, r=0, t=55, b=0),
-                legend=dict(yanchor="top", y=0.98, xanchor="left", x=0.01, bgcolor="rgba(255,255,255,0.75)"),
+                showlegend=False,
             )
             st.plotly_chart(
                 fig_3d, width="stretch",

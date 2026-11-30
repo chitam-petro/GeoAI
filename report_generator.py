@@ -382,7 +382,7 @@ def _add_table(doc, headers, rows, widths=None, font_size=9.0):
 
 def _fig_to_bytes(fig):
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=260, bbox_inches="tight", facecolor="white")
+    fig.savefig(buf, format="png", dpi=260, bbox_inches="tight", facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     return buf
@@ -666,70 +666,87 @@ def _plot_kriging_maps(gx, gy, estimate, variance, xy, vcol, lang, title_left=No
 
 
 def _plot_kriging3d_volume(krig3d, xyz, vcol, z_name, lang):
-    """3D volume & multi-threshold isosurface visualization (pure matplotlib, high DPI)."""
+    """3D relief surface (dark theme with contours) & clean multi-layer 3D volume, zero dots."""
     gx = np.asarray(krig3d["gx"], dtype=float)
     gy = np.asarray(krig3d["gy"], dtype=float)
     gz = np.asarray(krig3d["gz"], dtype=float)
     E = np.asarray(krig3d["E"], dtype=float)
-    cmap = _mpl_cmap(krig3d.get("colorscale", "Viridis"))
+    cmap = _mpl_cmap(krig3d.get("colorscale", "Jet"))
     reverse_z = bool(krig3d.get("reverse_depth", False))
+    dark = bool(krig3d.get("dark_theme", True))
 
     XX, YY, ZZ = np.meshgrid(gx, gy, gz, indexing="xy")
     xf, yf, zf, vf = XX.ravel(), YY.ravel(), ZZ.ravel(), E.ravel()
     valid = np.isfinite(vf)
     xf, yf, zf, vf = xf[valid], yf[valid], zf[valid], vf[valid]
 
-    vmin = float(krig3d.get("isomin", np.nanpercentile(vf, 10)))
-    vmax = float(krig3d.get("isomax", np.nanpercentile(vf, 95)))
+    vmin = float(krig3d.get("isomin", np.nanpercentile(vf, 2)))
+    vmax = float(krig3d.get("isomax", np.nanpercentile(vf, 98)))
     if vmax <= vmin:
         vmin, vmax = float(np.nanmin(vf)), float(np.nanmax(vf)) + 1e-9
 
-    fig = plt.figure(figsize=(10.6, 4.8))
-    ax1 = fig.add_subplot(1, 2, 1, projection="3d")
-    ax2 = fig.add_subplot(1, 2, 2, projection="3d")
+    sel_idx = max(0, min(int(krig3d.get("slice_idx", len(gz) // 2)), len(gz) - 1))
+    surf_src = str(krig3d.get("surface_src", "Lát cắt Z đang chọn"))
+    surf_z = E[:, :, sel_idx] if surf_src == "Lát cắt Z đang chọn" else np.nanmean(E, axis=2)
+    XX2, YY2 = np.meshgrid(gx, gy, indexing="xy")
 
-    # Panel 1: Semi-transparent 3D volume cloud within [vmin, vmax]
-    keep = (vf >= vmin) & (vf <= vmax)
-    if not np.any(keep):
-        keep = np.ones_like(vf, dtype=bool)
-    sc1 = ax1.scatter(xf[keep], yf[keep], zf[keep], c=vf[keep], cmap=cmap,
-                      vmin=vmin, vmax=vmax, s=16, alpha=0.22, edgecolors="none")
-    if xyz is not None and len(xyz):
-        xyz_arr = np.asarray(xyz, dtype=float)
-        ax1.scatter(xyz_arr[:, 0], xyz_arr[:, 1], xyz_arr[:, 2],
-                    c="#111111", s=12, alpha=0.85, depthshade=False,
-                    label="Real samples" if lang == "en" else "Mẫu đo thực")
-    ax1.set_title("3D Semi-Transparent Volume" if lang == "en" else "Thể tích 3D bán trong suốt", fontweight="bold", fontsize=9.8)
-    ax1.set_xlabel("X", fontsize=8.5)
-    ax1.set_ylabel("Y", fontsize=8.5)
-    ax1.set_zlabel(z_name, fontsize=8.5)
-    ax1.view_init(elev=26, azim=-55)
-    if reverse_z:
-        ax1.invert_zaxis()
+    bg = "#080d22" if dark else "#ffffff"
+    fg = "#cbd5e1" if dark else "#1e293b"
+    pane_rgba = (0.031, 0.051, 0.133, 1.0) if dark else (0.97, 0.98, 0.99, 1.0)
 
-    # Panel 2: Multi-layer isosurface shells (high-value core + mid shell + low shell)
+    fig = plt.figure(figsize=(10.8, 4.9), facecolor=bg)
+    ax1 = fig.add_subplot(1, 2, 1, projection="3d", facecolor=bg)
+    ax2 = fig.add_subplot(1, 2, 2, projection="3d", facecolor=bg)
+
+    # Panel 1: Smooth 3D Relief Surface with draped dark contour lines (no dots)
+    surf = ax1.plot_surface(
+        XX2, YY2, surf_z, cmap=cmap, vmin=vmin, vmax=vmax,
+        rstride=1, cstride=1, linewidth=0, antialiased=True, shade=True,
+    )
+    try:
+        ax1.contour(XX2, YY2, surf_z, levels=10, colors="#222222", linewidths=0.75, alpha=0.85)
+    except Exception:
+        pass
+    ax1.set_title(
+        ("3D Relief Surface with Contours" if lang == "en" else "Bề mặt 3D nổi khối kèm đường đồng mức"),
+        fontweight="bold", fontsize=9.8, color=fg, pad=8,
+    )
+    ax1.set_xlabel("X", fontsize=8.5, color=fg)
+    ax1.set_ylabel("Y", fontsize=8.5, color=fg)
+    ax1.set_zlabel(vcol, fontsize=8.5, color=fg)
+    ax1.view_init(elev=32, azim=-62)
+
+    # Panel 2: Multi-layer semi-transparent 3D volume / isosurface shells (no dots)
     q_levels = np.linspace(vmin, vmax, 5)
-    alphas = [0.12, 0.22, 0.38, 0.62]
-    sizes = [12, 18, 26, 36]
+    alphas = [0.10, 0.22, 0.38, 0.62]
+    sizes = [14, 20, 28, 36]
     for i in range(4):
         m_shell = (vf >= q_levels[i]) & (vf <= q_levels[i + 1])
         if np.any(m_shell):
-            ax2.scatter(xf[m_shell], yf[m_shell], zf[m_shell], c=vf[m_shell], cmap=cmap,
-                        vmin=vmin, vmax=vmax, s=sizes[i], alpha=alphas[i], edgecolors="none")
-    if xyz is not None and len(xyz):
-        xyz_arr = np.asarray(xyz, dtype=float)
-        ax2.scatter(xyz_arr[:, 0], xyz_arr[:, 1], xyz_arr[:, 2],
-                    c="#111111", s=12, alpha=0.85, depthshade=False)
-    ax2.set_title("Multi-Layer 3D Isosurface Shells" if lang == "en" else "Các lớp đẳng trị (Isosurface nhiều lớp)", fontweight="bold", fontsize=9.8)
-    ax2.set_xlabel("X", fontsize=8.5)
-    ax2.set_ylabel("Y", fontsize=8.5)
-    ax2.set_zlabel(z_name, fontsize=8.5)
-    ax2.view_init(elev=22, azim=-130)
+            ax2.scatter(
+                xf[m_shell], yf[m_shell], zf[m_shell], c=vf[m_shell], cmap=cmap,
+                vmin=vmin, vmax=vmax, s=sizes[i], alpha=alphas[i], edgecolors="none",
+            )
+    ax2.set_title(
+        ("Multi-Layer 3D Isosurface / Volume" if lang == "en" else "Thể tích 3D & Isosurface nhiều lớp"),
+        fontweight="bold", fontsize=9.8, color=fg, pad=8,
+    )
+    ax2.set_xlabel("X", fontsize=8.5, color=fg)
+    ax2.set_ylabel("Y", fontsize=8.5, color=fg)
+    ax2.set_zlabel(z_name, fontsize=8.5, color=fg)
+    ax2.view_init(elev=24, azim=-128)
     if reverse_z:
         ax2.invert_zaxis()
 
-    cbar = fig.colorbar(sc1, ax=[ax1, ax2], shrink=0.72, pad=0.06)
-    cbar.set_label(vcol, fontsize=9)
+    for ax in (ax1, ax2):
+        ax.tick_params(colors=fg, labelsize=7.5)
+        for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+            axis.set_pane_color(pane_rgba)
+            axis._axinfo["grid"]["color"] = (0.72, 0.80, 0.90, 0.30) if dark else (0.75, 0.78, 0.82, 0.55)
+
+    cbar = fig.colorbar(surf, ax=[ax1, ax2], shrink=0.72, pad=0.06)
+    cbar.set_label(vcol, fontsize=9, color=fg)
+    cbar.ax.yaxis.set_tick_params(color=fg, labelcolor=fg)
     return fig
 
 
@@ -1387,7 +1404,7 @@ def build_report_docx(ctx: dict, lang: str = "vi") -> bytes:
                             if lang == "vi" else
                             f"3D semi-transparent volume and multi-layer isosurface shells ({vcol}, {krig3d.get('colorscale', 'Viridis')} colorscale)."),
             width_in=6.4,
-            note=("Các chấm đen là vị trí mẫu đo thực; không có điểm đo hoặc giếng giả." if lang == "vi" else "Black markers indicate real sample locations; no synthetic wells or points were added."),
+            note=("Hình 3D ẩn các chấm mẫu để hiển thị rõ bề mặt/thể tích; mọi giá trị đều nội suy hoàn toàn từ dữ liệu thực, không thêm giếng giả." if lang == "vi" else "Sample markers are omitted on the 3D view for visual clarity; all values are interpolated strictly from real samples with no synthetic wells."),
         )
         _add_figure(
             doc, _plot_kriging3d_slices_with_contours(krig3d, xyz, vcol, z_name, lang),
