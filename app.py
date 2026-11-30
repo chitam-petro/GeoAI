@@ -1,5 +1,5 @@
 """
-app.py - PyGeoStat Pro: Ứng dụng Địa thống kê Dầu khí
+app.py - PyGeoStat Pro: Ứng dụng Địa thống kê Dầu khí (hỗ trợ 2D/3D và 1D LAS/GSLIB)
 Chạy:  streamlit run app.py
 """
 import numpy as np
@@ -56,61 +56,291 @@ def run_kriging(xy, z, model, params, nx, ny, pad, neighbors, mask_dist, az, ani
 # ---------------------------------------------------------------- SIDEBAR: NẠP DỮ LIỆU
 with st.sidebar:
     st.header("1. Dữ liệu đầu vào")
-    project_name = st.text_input("Tên dự án / Vỉa", value="Reservoir Block A – Porosity Study")
-    up = st.file_uploader("Upload .csv / .dat / .txt (hỗ trợ GSLIB)",
-                          type=["csv", "dat", "txt", "gslib", "out"])
-    use_demo = st.checkbox("Dùng dữ liệu demo dầu khí (3D + Địa chấn)", value=True if up is None else False)
-    null_val = st.number_input("Giá trị null cần loại (vd -999)", value=-999.0)
+    up = st.file_uploader(
+        "Upload file (.las / .dat / .csv / .txt / GSLIB / không có đuôi)",
+        type=None,
+    )
+    use_demo = st.checkbox("Dùng dữ liệu demo dầu khí (2D/3D + Địa chấn)", value=(up is None))
 
+meta = {"format": "DEMO", "null_val": -999.0, "well_name": "Reservoir Block A"}
 if up is not None:
     try:
-        raw_df = gc.read_table(up.getvalue())
+        raw_df, meta = gc.read_table_with_meta(up.getvalue())
     except Exception as e:
         st.error(f"Không đọc được file: {e}")
         st.stop()
 elif use_demo:
     raw_df = gc.demo_data()
 else:
-    st.info("⬅️ Upload file dữ liệu hoặc tick 'Dùng dữ liệu demo dầu khí' ở thanh bên trái.")
+    st.info("⬅️ Hãy upload file dữ liệu (kể cả file LAS từ Petrel, GSLIB hoặc file không có đuôi) hoặc tick 'Dùng dữ liệu demo'.")
     st.stop()
 
-if raw_df.shape[1] < 3:
-    st.error("Cần tối thiểu 3 cột số: X, Y và biến cần nội suy.")
+if raw_df.shape[1] < 2:
+    st.error("File cần tối thiểu 2 cột số (vd Độ sâu + Biến cần phân tích).")
     st.stop()
 
-dx, dy, dv, dz, ds = gc.detect_columns(raw_df)
+default_proj = meta["well_name"] if meta.get("well_name") else (up.name if up else "Reservoir Study")
+with st.sidebar:
+    project_name = st.text_input("Tên dự án / Giếng", value=default_proj)
+    st.caption(f"Định dạng nhận diện: **{meta['format']}** ({len(raw_df)} dòng, {raw_df.shape[1]} cột)")
+    null_val = st.number_input("Giá trị null cần loại", value=float(meta["null_val"]), format="%.2f")
+
+auto_mode, dx, dy, dv, dz, ds = gc.detect_columns(raw_df, null_val=null_val)
 cols = list(raw_df.columns)
 
 with st.sidebar:
-    st.caption("Cột nhận dạng tự động:")
-    xcol = st.selectbox("Cột X", cols, index=cols.index(dx))
-    ycol = st.selectbox("Cột Y", cols, index=cols.index(dy))
-    vopts = [c for c in cols if c not in (xcol, ycol)]
-    vcol = st.selectbox("Biến mục tiêu (V)", vopts, index=vopts.index(dv) if dv in vopts else 0)
+    mode_opts = ["1D (Theo độ sâu – 1 giếng)", "2D / 3D (Bản đồ nhiều giếng)"]
+    # Nếu chỉ có 2 cột thì bắt buộc 1D
+    if raw_df.shape[1] < 3:
+        mode = "1D"
+        st.info("Tự động chạy chế độ **1D theo độ sâu** (file có 2 cột).")
+    else:
+        mode_sel = st.radio(
+            "Chế độ phân tích",
+            mode_opts,
+            index=0 if auto_mode == "1D" else 1,
+        )
+        mode = "1D" if mode_sel.startswith("1D") else "2D"
 
-    z_opts = ["(Không có)"] + [c for c in cols if c not in (xcol, ycol, vcol)]
-    z_idx = z_opts.index(dz) if dz in z_opts else 0
-    zcol_sel = st.selectbox("Cột độ sâu Z (cho 3D Variogram)", z_opts, index=z_idx)
-    zcol = None if zcol_sel == "(Không có)" else zcol_sel
+    st.header("2. Chọn cột & Tham số")
+    if mode == "1D":
+        d_idx = cols.index(dz) if dz in cols else 0
+        dcol = st.selectbox("Cột độ sâu (DEPT / Depth)", cols, index=d_idx)
+        vopts = [c for c in cols if c != dcol]
+        vcol = st.selectbox("Biến mục tiêu (V)", vopts, index=vopts.index(dv) if dv in vopts else 0)
+        collapse_steps = st.checkbox(
+            "Gộp bậc thang Petrel về trung điểm (khuyên dùng cho file STEP=0)",
+            value=(meta["format"] == "LAS"),
+        )
+        drop_zeros = st.checkbox("Loại các dòng có giá trị bằng 0.0", value=False)
+    else:
+        xcol = st.selectbox("Cột X", cols, index=cols.index(dx) if dx in cols else 0)
+        ycol = st.selectbox("Cột Y", cols, index=cols.index(dy) if dy in cols else (1 if len(cols) > 1 else 0))
+        vopts = [c for c in cols if c not in (xcol, ycol)]
+        vcol = st.selectbox("Biến mục tiêu (V)", vopts, index=vopts.index(dv) if dv in vopts else 0)
 
-    s_opts = ["(Không có)"] + [c for c in cols if c not in (xcol, ycol, vcol, zcol)]
-    s_idx = s_opts.index(ds) if ds in s_opts else 0
-    scol_sel = st.selectbox("Biến phụ / Địa chấn (KED / Co-Kriging)", s_opts, index=s_idx)
-    scol = None if scol_sel == "(Không có)" else scol_sel
+        z_opts = ["(Không có)"] + [c for c in cols if c not in (xcol, ycol, vcol)]
+        zcol_sel = st.selectbox("Cột độ sâu Z (cho 3D Variogram)", z_opts,
+                                index=z_opts.index(dz) if dz in z_opts else 0)
+        zcol = None if zcol_sel == "(Không có)" else zcol_sel
 
-    st.header("2. Tham số Kriging")
+        s_opts = ["(Không có)"] + [c for c in cols if c not in (xcol, ycol, vcol, zcol)]
+        scol_sel = st.selectbox("Biến phụ / Địa chấn (KED / Co-Kriging)", s_opts,
+                                index=s_opts.index(ds) if ds in s_opts else 0)
+        scol = None if scol_sel == "(Không có)" else scol_sel
+
     nb = st.number_input("Số lân cận tối đa (0 = toàn bộ)", 0, 500, 0, step=5)
     neighbors = int(nb) if nb > 0 else None
 
+
+# =====================================================================
+# LUỒNG 1: CHẾ ĐỘ 1D THEO ĐỘ SÂU (LAS / CORE 1 GIẾNG)
+# =====================================================================
+if mode == "1D":
+    data_1d, info = gc.clean_data_1d(raw_df, dcol, vcol, null_val,
+                                     collapse_steps=collapse_steps, drop_zeros=drop_zeros)
+    if info["n"] < 10:
+        st.error(
+            f"Cột **{vcol}** chỉ còn **{info['n']}** điểm hợp lệ sau khi lọc `{null_val}`. "
+            "Hãy chọn cột khác có dữ liệu thực (vd `PoroPetrophysic` hoặc `PermPetrophysic`)."
+        )
+        st.stop()
+
+    depth = data_1d["DEPTH"].values
+    z_raw = data_1d["V"].values
+    xy_1d = np.column_stack([depth, np.zeros_like(depth)])
+
+    t1, t2, t3, t4, t5, t6 = st.tabs([
+        "📄 Dữ liệu 1D & Log",
+        "📊 Thống kê & Chuẩn hóa",
+        "📈 Variogram 1D (Phương đứng)",
+        "🧮 Mô hình & CV",
+        "📉 Nội suy Kriging 1D",
+        "📑 Xuất Báo cáo (VI / EN)",
+    ])
+
+    with t1:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Số dòng gốc", info["n_raw"])
+        c2.metric("Bị loại (null / 0)", info["n_removed"])
+        c3.metric("Bậc thang đã gộp", info["n_step_merged"])
+        c4.metric("Số điểm 1D dùng", info["n"])
+
+        col_log, col_tbl = st.columns([1.3, 1])
+        fig_log = go.Figure(go.Scatter(
+            x=z_raw, y=depth, mode="lines+markers",
+            line=dict(color="#1B365D", width=1.8), marker=dict(size=5),
+        ))
+        fig_log.update_yaxes(autorange="reversed", title=dcol)
+        fig_log.update_xaxes(title=vcol)
+        fig_log.update_layout(title=f"Đường cong giếng khoan: {vcol} theo {dcol}", height=480)
+        col_log.plotly_chart(fig_log, width="stretch")
+        col_tbl.dataframe(data_1d, width="stretch", height=480)
+
+    with t2:
+        st.subheader(f"Thống kê mô tả 1D: {vcol}")
+        st.dataframe(pd.DataFrame(gc.describe(z_raw), index=["Giá trị"]).T.style.format("{:.5g}"),
+                     width="content")
+        nm = gc.normality(z_raw)
+        st.write(
+            f"**Shapiro-Wilk:** W = {nm['W']:.4f}, p = {nm['p']:.4g} → "
+            + ("✅ xấp xỉ phân phối chuẩn" if nm["is_normal"] else "⚠️ **không** phân phối chuẩn")
+            + f" (skewness = {nm['skew']:.2f})"
+        )
+        auto_name, auto_tab = gc.auto_transform(z_raw)
+        choice = st.radio(
+            "Biến đổi dữ liệu", ["auto"] + list(TRANSFORM_LABEL), horizontal=True,
+            format_func=lambda k: f"Tự động (đề xuất: {TRANSFORM_LABEL[auto_name]})" if k == "auto"
+            else TRANSFORM_LABEL[k],
+        )
+        tname = auto_name if choice == "auto" else choice
+        tr = gc.Transformer(tname, z_raw)
+        z = tr.y
+        nm2 = gc.normality(z)
+        with st.expander("So sánh các phép biến đổi"):
+            st.dataframe(auto_tab.style.format({"W": "{:.4f}", "p-value": "{:.3g}", "Skew": "{:.3f}"}),
+                         hide_index=True)
+        st.success(f"Đang dùng: **{TRANSFORM_LABEL[tname]}** → W = {nm2['W']:.4f}, p = {nm2['p']:.3g}")
+
+        fig = make_subplots(rows=1, cols=3, subplot_titles=(
+            "Histogram gốc", "Histogram sau biến đổi", "Q-Q plot (sau biến đổi)"
+        ))
+        fig.add_histogram(x=z_raw, nbinsx=20, row=1, col=1, marker_color="#4C78A8")
+        fig.add_histogram(x=z, nbinsx=20, row=1, col=2, marker_color="#54A24B")
+        (osm, osr), (slope, icpt, _) = stats.probplot(z, dist="norm")
+        fig.add_scatter(x=osm, y=osr, mode="markers", row=1, col=3, marker=dict(size=5))
+        fig.add_scatter(x=[osm.min(), osm.max()], y=[icpt + slope * osm.min(), icpt + slope * osm.max()],
+                        mode="lines", row=1, col=3, line=dict(color="red"))
+        fig.update_layout(height=340, showlegend=False)
+        st.plotly_chart(fig, width="stretch")
+
+    with t3:
+        d_span = float(np.ptp(depth))
+        c1, c2, c3 = st.columns(3)
+        max_dist = c1.number_input("Khoảng cách độ sâu tối đa (lag max)",
+                                   value=float(round(d_span * 0.5, 2)), min_value=1e-4)
+        n_lags = c2.slider("Số lag", 4, 30, 12)
+        min_pairs = c3.slider("Số cặp tối thiểu mỗi lag", 1, 50, 5)
+        lags, gam, counts = gc.experimental_variogram(xy_1d, z, n_lags, max_dist, min_pairs)
+        if len(lags) < 3:
+            st.error("Quá ít lag hợp lệ. Hãy giảm số lag / số cặp tối thiểu hoặc tăng lag max.")
+            st.stop()
+
+        fig_v = go.Figure(go.Scatter(
+            x=lags, y=gam, mode="markers+text", text=[str(c) for c in counts],
+            textposition="top center", marker=dict(size=9, color="#2E7D32"), name="Thực nghiệm 1D",
+        ))
+        fig_v.add_hline(y=float(np.var(z, ddof=1)), line_dash="dot", line_color="gray",
+                        annotation_text="Phương sai mẫu")
+        fig_v.update_layout(title=f"Semivariogram phương đứng 1D ({vcol})", height=420,
+                            xaxis_title=f"Khoảng cách Δ{dcol}", yaxis_title="γ(h)", yaxis_rangemode="tozero")
+        st.plotly_chart(fig_v, width="stretch")
+        st.dataframe(pd.DataFrame({"Lag (ΔDepth)": lags, "γ(h)": gam, "Số cặp": counts}),
+                     hide_index=True, height=200)
+
+    with t4:
+        with st.spinner("Đang khớp mô hình 1D & chạy Leave-One-Out Cross-Validation…"):
+            fit_tab, fit_params, fit_cv = run_fit_and_cv(xy_1d, z, lags, gam, counts, max_dist, neighbors)
+        if fit_tab.empty:
+            st.error("Không khớp được mô hình nào.")
+            st.stop()
+        best = fit_tab.loc[0, "Mô hình"]
+        st.markdown(f"🏆 **Mô hình đề xuất (1D): {best}** (CV RMSE thấp nhất; MSDR ≈ 1 là tốt)")
+        show = fit_tab.drop(columns=["|MSDR-1|"]).set_index("Mô hình")
+        st.dataframe(show.style.format({
+            "Nugget": "{:.4g}", "Partial sill": "{:.4g}", "Sill": "{:.4g}", "Range": "{:.2f}",
+            "Nugget/Sill (%)": "{:.1f}", "R²": "{:.3f}", "RSS": "{:.4g}", "Cressie WLS": "{:.4g}",
+            "CV ME": "{:.4g}", "CV RMSE": "{:.4g}", "CV MAE": "{:.4g}", "MSDR": "{:.3f}", "CV R²": "{:.3f}",
+        }), width="stretch")
+
+        model = st.selectbox("Chọn mô hình dùng cho Kriging 1D", list(show.index), index=list(show.index).index(best))
+        cL, cR = st.columns(2)
+        hh = np.linspace(1e-6, max_dist, 250)
+        fig_m = go.Figure(go.Scatter(x=lags, y=gam, mode="markers", name="Thực nghiệm", marker=dict(size=9, color="black")))
+        for name, p_val in fit_params.items():
+            fig_m.add_scatter(x=hh, y=gc.gamma_model(name, p_val, hh), mode="lines", name=name,
+                              line=dict(width=4 if name == best else 2))
+        fig_m.update_layout(title="Khớp mô hình Variogram 1D", height=380,
+                            xaxis_title=f"Δ{dcol}", yaxis_title="γ(h)", yaxis_rangemode="tozero")
+        cL.plotly_chart(fig_m, width="stretch")
+
+        pred, _ = fit_cv[model]
+        zmin, zmax = float(min(z.min(), pred.min())), float(max(z.max(), pred.max()))
+        fig_cv = go.Figure(go.Scatter(x=z, y=pred, mode="markers", marker=dict(size=6, opacity=0.75)))
+        fig_cv.add_scatter(x=[zmin, zmax], y=[zmin, zmax], mode="lines", line=dict(color="red", dash="dash"))
+        fig_cv.update_layout(title=f"Cross-Validation ({model})", height=380, showlegend=False,
+                             xaxis_title="Thực đo (đã biến đổi)", yaxis_title="Dự báo")
+        cR.plotly_chart(fig_cv, width="stretch")
+
+    with t5:
+        p = tuple(float(v) for v in fit_params[model])
+        n_pts = st.slider("Số điểm nội suy dọc theo độ sâu", 50, 500, 200, step=25)
+        d_grid = np.linspace(depth.min(), depth.max(), n_pts)
+        tg_1d = np.column_stack([d_grid, np.zeros_like(d_grid)])
+        est_tr, var_1d = gc.ordinary_kriging(xy_1d, z, tg_1d, model, p, neighbors)
+        std_1d = np.sqrt(var_1d)
+        est_orig = tr.inverse(est_tr, var_1d if tname == "log" else None)
+        hi_orig = tr.inverse(est_tr + 1.96 * std_1d)
+        lo_orig = tr.inverse(est_tr - 1.96 * std_1d)
+
+        fig_k1 = go.Figure()
+        fig_k1.add_scatter(x=hi_orig, y=d_grid, mode="lines", line=dict(width=0), showlegend=False)
+        fig_k1.add_scatter(x=lo_orig, y=d_grid, mode="lines", line=dict(width=0),
+                           fill="tonextx", fillcolor="rgba(27,54,93,0.18)", name="Khoảng tin cậy 95%")
+        fig_k1.add_scatter(x=est_orig, y=d_grid, mode="lines",
+                           line=dict(color="#1B365D", width=2.2), name=f"Kriging 1D ({model})")
+        fig_k1.add_scatter(x=z_raw, y=depth, mode="markers",
+                           marker=dict(color="crimson", size=6), name="Mẫu đo thực")
+        fig_k1.update_yaxes(autorange="reversed", title=dcol)
+        fig_k1.update_xaxes(title=vcol)
+        fig_k1.update_layout(title=f"Hồ sơ nội suy Ordinary Kriging 1D – {vcol}", height=520)
+        st.plotly_chart(fig_k1, width="stretch")
+
+        out_1d = pd.DataFrame({
+            dcol: d_grid, f"{vcol}_OK": est_orig,
+            "CI95_Low": lo_orig, "CI95_High": hi_orig, "Krig_Std_Transformed": std_1d,
+        })
+        st.download_button("⬇️ Tải kết quả Kriging 1D (CSV)", out_1d.to_csv(index=False).encode(),
+                           f"kriging_1d_{vcol}.csv", "text/csv")
+
+    with t6:
+        st.subheader("Xuất Báo cáo Phân tích Địa thống kê 1D (.docx) – 2 Phiên bản (VI / EN)")
+        ctx_1d = {
+            "project_name": f"{project_name} (1D Vertical Analysis)",
+            "vcol": vcol, "info": info, "xy": xy_1d, "z_raw": z_raw, "z_tr": z,
+            "tname": TRANSFORM_LABEL[tname], "nm_raw": nm, "nm_tr": nm2,
+            "declust": None, "lags": lags, "gam": gam,
+            "fit_tab": fit_tab, "fit_params": fit_params, "best_model": best, "max_dist": max_dist,
+            "aniso": None, "v3d": None, "krig": None, "sec_krig": None, "sgs": None, "vol": None,
+        }
+        if st.button("⚙️ Tạo đồng thời 2 bản Báo cáo Word (VI + EN)", type="primary"):
+            with st.spinner("Đang biên soạn 2 file .docx…"):
+                st.session_state["docx_vi_1d"] = rg.build_report_docx(ctx_1d, lang="vi")
+                st.session_state["docx_en_1d"] = rg.build_report_docx(ctx_1d, lang="en")
+            st.success("Đã tạo xong cả 2 phiên bản báo cáo!")
+        if "docx_vi_1d" in st.session_state and "docx_en_1d" in st.session_state:
+            b1, b2 = st.columns(2)
+            b1.download_button("⬇️ Tải Báo cáo Tiếng Việt (.docx)", st.session_state["docx_vi_1d"],
+                               f"BaoCao_1D_{vcol}_VI.docx",
+                               "application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch")
+            b2.download_button("⬇️ Download English Report (.docx)", st.session_state["docx_en_1d"],
+                               f"Geostat_1D_Report_{vcol}_EN.docx",
+                               "application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch")
+
+    st.stop()
+
+
+# =====================================================================
+# LUỒNG 2: CHẾ ĐỘ 2D / 3D (BẢN ĐỒ NHIỀU GIẾNG)
+# =====================================================================
 data_2d, data_3d, info = gc.clean_data(raw_df, xcol, ycol, vcol, null_val, zcol=zcol, scol=scol)
 if info["n"] < 15:
-    st.error(f"Chỉ còn {info['n']} điểm hợp lệ – quá ít để phân tích địa thống kê.")
+    st.error(f"Chỉ còn {info['n']} điểm hợp lệ – quá ít để phân tích 2D. Nếu đây là file 1 giếng, hãy chuyển sang chế độ **1D** ở thanh bên trái.")
     st.stop()
 
 xy = data_2d[["X", "Y"]].values
 z_raw = data_2d["V"].values
 
-# Tự động xóa cache bản đồ cũ nếu đổi dữ liệu / cột
 data_sig = (xcol, ycol, vcol, zcol, scol, null_val, len(xy), float(z_raw.sum()))
 if st.session_state.get("data_sig") != data_sig:
     for k in ("krig", "sec_krig", "sgs", "vol", "aniso", "v3d"):
@@ -128,9 +358,7 @@ tabs = st.tabs([
     "📑 Xuất Báo cáo (VI / EN)",
 ])
 
-# =====================================================================
-# TAB 1: DỮ LIỆU & CELL DECLUSTERING
-# =====================================================================
+# TAB 1: DỮ LIỆU & DECLUSTERING
 with tabs[0]:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Số dòng gốc", info["n_raw"])
@@ -181,9 +409,7 @@ with tabs[0]:
     with st.expander("Xem bảng dữ liệu sạch (200 dòng đầu)"):
         st.dataframe(data_2d.head(200), width="stretch", height=240)
 
-# =====================================================================
 # TAB 2: THỐNG KÊ & CHUẨN HÓA
-# =====================================================================
 with tabs[1]:
     st.subheader(f"Thống kê mô tả: {vcol}")
     weights = declust["weights"] if declust is not None else None
@@ -224,9 +450,7 @@ with tabs[1]:
     fig.update_layout(height=350, showlegend=False)
     st.plotly_chart(fig, width="stretch")
 
-# =====================================================================
-# TAB 3: VARIOGRAM (ĐẲNG HƯỚNG / DỊ HƯỚNG 2D / 3D NGANG-ĐỨNG)
-# =====================================================================
+# TAB 3: VARIOGRAM
 with tabs[2]:
     diag = float(np.hypot(*np.ptp(xy, axis=0)))
     sub_iso, sub_aniso, sub_3d = st.tabs(["Đẳng hướng (Isotropic)", "Dị hướng 2D (Directional)", "Variogram 3D (Ngang/Đứng)"])
@@ -289,7 +513,7 @@ with tabs[2]:
                 a_maj=float(p_maj[2]), a_min=float(p_min[2]), ratio=float(ratio_est),
             )
         else:
-            st.warning("Chưa đủ cặp điểm ở một trong hai phương. Hãy tăng dung sai góc (tolerance) hoặc giảm số cặp tối thiểu.")
+            st.warning("Chưa đủ cặp điểm ở một trong hai phương. Hãy tăng dung sai góc hoặc giảm số cặp tối thiểu.")
 
     with sub_3d:
         if zcol is None or "Z" not in data_3d.columns:
@@ -318,23 +542,21 @@ with tabs[2]:
             if p_h is not None:
                 hh_h = np.linspace(1e-6, res3d["max_dist_h"], 200)
                 fig_h.add_scatter(x=hh_h, y=gc.gamma_model(mod_3d, p_h, hh_h), mode="lines", name=f"a_h={p_h[2]:.1f}")
-            fig_h.update_layout(title="Variogram 3D – Phương ngang (Horizontal)", height=380, xaxis_title="h_xy", yaxis_title="γ(h)", yaxis_rangemode="tozero")
+            fig_h.update_layout(title="Variogram 3D – Phương ngang", height=380, xaxis_title="h_xy", yaxis_title="γ(h)", yaxis_rangemode="tozero")
             col_h.plotly_chart(fig_h, width="stretch")
 
             fig_v = go.Figure(go.Scatter(x=vl, y=vg, mode="markers", name="Đứng", marker=dict(size=9, color="#2E7D32")))
             if p_v is not None:
                 hh_v = np.linspace(1e-6, res3d["max_dist_v"], 200)
                 fig_v.add_scatter(x=hh_v, y=gc.gamma_model(mod_3d, p_v, hh_v), mode="lines", name=f"a_v={p_v[2]:.2f}")
-            fig_v.update_layout(title="Variogram 3D – Phương đứng (Vertical)", height=380, xaxis_title="h_z", yaxis_title="γ(h)", yaxis_rangemode="tozero")
+            fig_v.update_layout(title="Variogram 3D – Phương đứng", height=380, xaxis_title="h_z", yaxis_title="γ(h)", yaxis_rangemode="tozero")
             col_v.plotly_chart(fig_v, width="stretch")
 
             if p_h is not None and p_v is not None:
-                st.success(f"Range ngang **a_h = {p_h[2]:.1f}** | Range đứng **a_v = {p_v[2]:.2f}** → Tỉ số ngang/đứng **a_h / a_v = {p_h[2]/p_v[2]:.1f}**")
+                st.success(f"Range ngang **a_h = {p_h[2]:.1f}** | Range đứng **a_v = {p_v[2]:.2f}** → Tỉ số **a_h / a_v = {p_h[2]/p_v[2]:.1f}**")
             st.session_state["v3d"] = {**res3d, "model": mod_3d, "p_h": p_h, "p_v": p_v}
 
-# =====================================================================
-# TAB 4: KHỚP MÔ HÌNH & CROSS-VALIDATION
-# =====================================================================
+# TAB 4: MÔ HÌNH & CV
 with tabs[3]:
     az_use = az if use_aniso_krig else 0.0
     ar_use = aniso_ratio if use_aniso_krig else 1.0
@@ -370,9 +592,7 @@ with tabs[3]:
                          xaxis_title="Thực đo (đã biến đổi)", yaxis_title="Dự báo")
     c_right.plotly_chart(fig_cv, width="stretch")
 
-# =====================================================================
-# TAB 5: ORDINARY KRIGING (HỖ TRỢ DỊ HƯỚNG)
-# =====================================================================
+# TAB 5: ORDINARY KRIGING
 with tabs[4]:
     p = tuple(float(v) for v in fit_params[model])
     st.write(f"Mô hình: **{model}** | Nugget={p[0]:.4g}, Partial sill={p[1]:.4g}, Range={p[2]:.1f} | "
@@ -409,12 +629,10 @@ with tabs[4]:
                                "Krig_Std": np.sqrt(k["V"]).ravel()}).dropna()
         st.download_button("⬇️ Tải lưới OK (CSV)", out_df.to_csv(index=False).encode(), "ok_result.csv", "text/csv")
 
-# =====================================================================
-# TAB 6: KED & COLLOCATED CO-KRIGING (TÍCH HỢP ĐỊA CHẤN)
-# =====================================================================
+# TAB 6: KED & CO-KRIGING
 with tabs[5]:
     if scol is None or "S" not in data_2d.columns:
-        st.info("Hãy chọn **Biến phụ / Địa chấn** ở thanh bên trái (vd `SEISMIC_AI` trong dữ liệu demo) để chạy KED hoặc Co-Kriging.")
+        st.info("Hãy chọn **Biến phụ / Địa chấn** ở thanh bên trái để chạy KED hoặc Co-Kriging.")
     else:
         s_obs = data_2d["S"].values
         rho = float(np.corrcoef(z, s_obs)[0, 1])
@@ -428,7 +646,6 @@ with tabs[5]:
         if st.button("▶️ Chạy nội suy tích hợp địa chấn", type="primary"):
             with st.spinner("Đang nội suy trường địa chấn nền và chạy KED / Co-Kriging…"):
                 gx_s, gy_s, T_s = gc.make_grid(xy, nx_s, ny_s, 0.0)
-                # Nội suy lưới nền cho biến địa chấn bằng OK mượt (nếu chưa có lưới địa chấn riêng)
                 sl, sg, scnt = gc.experimental_variogram(xy, s_obs, n_lags, max_dist, min_pairs)
                 ps = gc.fit_model("Spherical", sl, sg, scnt, max_dist)
                 if ps is None:
@@ -461,9 +678,7 @@ with tabs[5]:
             fig2.update_layout(title="Độ lệch chuẩn ước lượng", height=480, yaxis=dict(scaleanchor="x"), showlegend=False)
             cB.plotly_chart(fig2, width="stretch")
 
-# =====================================================================
-# TAB 7: SEQUENTIAL GAUSSIAN SIMULATION (SGS) & TRỮ LƯỢNG P10/P50/P90
-# =====================================================================
+# TAB 7: SGS & TRỮ LƯỢNG
 with tabs[6]:
     st.subheader("Sequential Gaussian Simulation (SGS) & Đánh giá trữ lượng STOIIP (SPE-PRMS)")
     g1, g2, g3, g4 = st.columns(4)
@@ -482,7 +697,6 @@ with tabs[6]:
 
     if st.button("▶️ Chạy mô phỏng SGS & Tính P90/P50/P10", type="primary"):
         gx_q, gy_q, T_q = gc.make_grid(xy, nx_sim, ny_sim, 0.0)
-        # Tự động khớp variogram trong không gian Normal Score để SGS chính xác tuyệt đối
         tr_ns = gc.Transformer("nscore", z_raw, weights)
         l_ns, g_ns, c_ns = gc.experimental_variogram(xy, tr_ns.y, n_lags, max_dist, min_pairs)
         p_ns = gc.fit_model(model, l_ns, g_ns, c_ns, max_dist)
@@ -525,7 +739,7 @@ with tabs[6]:
         rA.plotly_chart(fig_e, width="stretch")
 
         fig_r0 = go.Figure(go.Heatmap(x=sgs["gx"], y=sgs["gy"], z=sgs["real0"], colorscale="Viridis", colorbar=dict(title=vcol)))
-        fig_r0.update_layout(title="Minh họa Realization #1 (giữ nguyên biến thiên thực)", height=400, yaxis=dict(scaleanchor="x"))
+        fig_r0.update_layout(title="Minh họa Realization #1", height=400, yaxis=dict(scaleanchor="x"))
         rB.plotly_chart(fig_r0, width="stretch")
 
         fig_vol = go.Figure(go.Histogram(x=vol["stoiip_mmstb"], nbinsx=20, marker_color="#2B6CB0"))
@@ -535,41 +749,17 @@ with tabs[6]:
         fig_vol.update_layout(title="Phân bố xác suất trữ lượng STOIIP (MMSTB)", height=360, xaxis_title="STOIIP (MMSTB)", yaxis_title="Tần suất")
         st.plotly_chart(fig_vol, width="stretch")
 
-# =====================================================================
-# TAB 8: XUẤT BÁO CÁO PHÂN TÍCH ĐỊA THỐNG KÊ SONG NGỮ (VI & EN)
-# =====================================================================
+# TAB 8: XUẤT BÁO CÁO SONG NGỮ
 with tabs[7]:
     st.subheader("Xuất Báo cáo Kỹ thuật Địa thống kê (.docx) – 2 Phiên bản (Tiếng Việt & Tiếng Anh)")
-    st.write(
-        "Báo cáo tự động tổng hợp toàn bộ bảng biểu, biểu đồ 300 DPI và nhận xét kỹ thuật từ các bước bạn đã chạy "
-        "(Declustering, Thống kê, Variogram Đẳng hướng/Dị hướng/3D, Cross-Validation, Ordinary Kriging, KED/Co-Kriging và SGS P90/P50/P10)."
-    )
-
     ctx = {
-        "project_name": project_name,
-        "vcol": vcol,
-        "info": info,
-        "xy": xy,
-        "z_raw": z_raw,
-        "z_tr": z,
-        "tname": TRANSFORM_LABEL[tname],
-        "nm_raw": nm,
-        "nm_tr": nm2,
-        "declust": declust,
-        "lags": lags,
-        "gam": gam,
-        "fit_tab": fit_tab,
-        "fit_params": fit_params,
-        "best_model": best,
-        "max_dist": max_dist,
-        "aniso": st.session_state.get("aniso"),
-        "v3d": st.session_state.get("v3d"),
-        "krig": st.session_state.get("krig"),
-        "sec_krig": st.session_state.get("sec_krig"),
-        "sgs": st.session_state.get("sgs"),
-        "vol": st.session_state.get("vol"),
+        "project_name": project_name, "vcol": vcol, "info": info, "xy": xy, "z_raw": z_raw, "z_tr": z,
+        "tname": TRANSFORM_LABEL[tname], "nm_raw": nm, "nm_tr": nm2, "declust": declust,
+        "lags": lags, "gam": gam, "fit_tab": fit_tab, "fit_params": fit_params, "best_model": best,
+        "max_dist": max_dist, "aniso": st.session_state.get("aniso"), "v3d": st.session_state.get("v3d"),
+        "krig": st.session_state.get("krig"), "sec_krig": st.session_state.get("sec_krig"),
+        "sgs": st.session_state.get("sgs"), "vol": st.session_state.get("vol"),
     }
-
     if st.button("⚙️ Tạo đồng thời 2 bản Báo cáo Word (VI + EN)", type="primary"):
         with st.spinner("Đang vẽ biểu đồ 300 DPI và biên soạn 2 file .docx…"):
             st.session_state["docx_vi"] = rg.build_report_docx(ctx, lang="vi")
@@ -579,16 +769,12 @@ with tabs[7]:
     if "docx_vi" in st.session_state and "docx_en" in st.session_state:
         b1, b2 = st.columns(2)
         b1.download_button(
-            "⬇️ Tải Báo cáo Tiếng Việt (.docx)",
-            data=st.session_state["docx_vi"],
+            "⬇️ Tải Báo cáo Tiếng Việt (.docx)", data=st.session_state["docx_vi"],
             file_name=f"BaoCao_DiaThongKe_{vcol}_VI.docx",
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            width="stretch",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch",
         )
         b2.download_button(
-            "⬇️ Download English Report (.docx)",
-            data=st.session_state["docx_en"],
+            "⬇️ Download English Report (.docx)", data=st.session_state["docx_en"],
             file_name=f"Geostatistical_Report_{vcol}_EN.docx",
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            width="stretch",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch",
         )

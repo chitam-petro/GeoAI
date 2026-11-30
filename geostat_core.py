@@ -1,15 +1,16 @@
 """
-geostat_core.py - Lõi địa thống kê dầu khí (không phụ thuộc giao diện)
+geostat_core.py - Lõi địa thống kê dầu khí (2D / 3D / 1D theo độ sâu)
+Hỗ trợ đọc trực tiếp:
+  - File LAS 1.2 / 2.0 (Petrel, IP, Techlog), tự nhận giá trị NULL (-999.25)
+  - File GSLIB (.dat), CSV, TXT và file KHÔNG có đuôi mở rộng
 Tính năng:
-  - Đọc dữ liệu (.csv/.txt/.dat/GSLIB), làm sạch, dữ liệu demo 3D + Địa chấn
-  - Cell Declustering (đa dịch gốc, tối ưu kích thước ô)
-  - Thống kê mô tả, kiểm định chuẩn, biến đổi (Log/Sqrt/Box-Cox/Normal Score)
-  - Variogram đẳng hướng, dị hướng 2D (Azimuth/Tolerance/Bandwidth), và 3D (Ngang/Đứng)
-  - Khớp mô hình WLS + Cross-Validation nhanh (Dubrule LOO)
-  - Ordinary Kriging (hỗ trợ dị hướng), KED (External Drift) & Collocated Co-Kriging (MM1)
-  - Sequential Gaussian Simulation (SGS) & tính trữ lượng STOIIP (P90 / P50 / P10)
+  - Chế độ 1D theo độ sâu (gộp bậc thang Petrel, Variogram đứng 1D, Kriging 1D)
+  - Chế độ 2D/3D: Cell Declustering, Variogram Đẳng hướng / Dị hướng 2D / 3D,
+    LOO Cross-Validation nhanh (Dubrule), Ordinary Kriging, KED & Co-Kriging (MM1),
+    Sequential Gaussian Simulation (SGS) & tính trữ lượng STOIIP (P90/P50/P10).
 """
 import io
+import re
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -20,26 +21,109 @@ from scipy.spatial.distance import cdist, pdist
 
 
 # =====================================================================
-# 1. ĐỌC DỮ LIỆU & DỮ LIỆU DEMO DẦU KHÍ (3D + CLUSTERED + SEISMIC)
+# 1. ĐỌC DỮ LIỆU (LAS 1.2/2.0, GSLIB, CSV/TXT, FILE KHÔNG ĐUÔI)
 # =====================================================================
+def _make_unique_names(names):
+    seen, out = {}, []
+    for raw in names:
+        c = " ".join(str(raw).strip().split())
+        if not c:
+            c = "Col"
+        if c in seen:
+            seen[c] += 1
+            out.append(f"{c}_{seen[c]}")
+        else:
+            seen[c] = 0
+            out.append(c)
+    return out
+
+
+def _parse_las(text):
+    """Đọc file LAS 1.2 / 2.0 (hỗ trợ cả WRAP = YES/NO, tự lấy NULL và WELL)."""
+    lines = text.splitlines()
+    has_v = any(l.strip().lower().startswith("~v") for l in lines[:80])
+    has_a = any(l.strip().lower().startswith("~a") for l in lines)
+    if not (has_v and has_a):
+        return None, None
+
+    section = None
+    curves = []
+    null_val = -999.25
+    well_name = ""
+    ascii_tokens = []
+
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("~"):
+            sec_char = s[1:2].lower()
+            section = sec_char
+            continue
+        if s.startswith("#"):
+            continue
+
+        if section == "w":
+            # VD: NULL . -999.250000 :   hoặc   WELL. Proposed 4 : WELL
+            head = s.split(":", 1)[0]
+            if "." in head:
+                mnem, rest = head.split(".", 1)
+                mnem = mnem.strip().upper()
+                # Bỏ phần đơn vị dính sau dấu chấm (nếu có)
+                rest_parts = rest.strip().split(None, 1)
+                if mnem == "NULL":
+                    # Lấy số cuối cùng trước dấu :
+                    nums = re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", rest)
+                    if nums:
+                        null_val = float(nums[-1])
+                elif mnem == "WELL":
+                    well_name = rest.strip()
+        elif section == "c":
+            head = s.split(":", 1)[0].strip()
+            if head:
+                cname = head.split(".", 1)[0].strip()
+                if cname:
+                    curves.append(cname)
+        elif section == "a":
+            ascii_tokens.extend(s.split())
+
+    if not curves or not ascii_tokens:
+        return None, None
+
+    n_cols = len(curves)
+    n_rows = len(ascii_tokens) // n_cols
+    if n_rows < 2:
+        return None, None
+    try:
+        arr = np.array(ascii_tokens[:n_rows * n_cols], dtype=float).reshape(n_rows, n_cols)
+    except ValueError:
+        return None, None
+
+    df = pd.DataFrame(arr, columns=_make_unique_names(curves))
+    meta = {"format": "LAS", "null_val": float(null_val), "well_name": well_name}
+    return df, meta
+
+
 def _parse_gslib(text):
+    """GSLIB: dòng 1 = tiêu đề, dòng 2 = số biến, tiếp theo = tên biến, sau đó là số liệu."""
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     if len(lines) < 4:
-        return None
+        return None, None
     parts = lines[1].split()
     if len(parts) != 1 or not parts[0].isdigit():
-        return None
+        return None, None
     nvar = int(parts[0])
     if nvar < 2 or len(lines) < 2 + nvar + 1:
-        return None
-    names = lines[2:2 + nvar]
+        return None, None
+    names = _make_unique_names(lines[2:2 + nvar])
     try:
         arr = np.array([l.split() for l in lines[2 + nvar:]], dtype=float)
     except ValueError:
-        return None
+        return None, None
     if arr.ndim != 2 or arr.shape[1] != nvar:
-        return None
-    return pd.DataFrame(arr, columns=[n.strip() for n in names])
+        return None, None
+    meta = {"format": "GSLIB", "null_val": -999.0, "well_name": lines[0]}
+    return pd.DataFrame(arr, columns=names), meta
 
 
 def _read_text(text, header):
@@ -57,61 +141,137 @@ def _is_number(s):
         return False
 
 
-def read_table(raw: bytes) -> pd.DataFrame:
+def read_table_with_meta(raw: bytes):
+    """Tự nhận dạng LAS, GSLIB, CSV/TXT (kể cả file không có đuôi mở rộng)."""
     text = raw.decode("utf-8-sig", errors="ignore")
-    df = _parse_gslib(text)
+
+    df, meta = _parse_las(text)
+    if df is None:
+        df, meta = _parse_gslib(text)
     if df is None:
         df = _read_text(text, header=0)
         if all(_is_number(c) for c in df.columns):
             df = _read_text(text, header=None)
             df.columns = [f"Col{i + 1}" for i in range(df.shape[1])]
-    df.columns = [str(c).strip() for c in df.columns]
-    # Xử lý trùng tên cột nếu có
-    seen, new_cols = {}, []
-    for c in df.columns:
-        if c in seen:
-            seen[c] += 1
-            new_cols.append(f"{c}_{seen[c]}")
-        else:
-            seen[c] = 0
-            new_cols.append(c)
-    df.columns = new_cols
+        df.columns = _make_unique_names(df.columns)
+        meta = {"format": "TABLE", "null_val": -999.0, "well_name": ""}
 
     keep = {}
     for c in df.columns:
         s = pd.to_numeric(df[c], errors="coerce")
         if s.notna().mean() >= 0.8:
             keep[c] = s
-    return pd.DataFrame(keep)
+    return pd.DataFrame(keep), meta
 
 
-def detect_columns(df):
+def read_table(raw: bytes) -> pd.DataFrame:
+    df, _ = read_table_with_meta(raw)
+    return df
+
+
+def _norm_colname(c):
+    """Chuẩn hóa tên cột: bỏ đơn vị trong ngoặc (ft), (m), (md), khoảng trắng, gạch dưới."""
+    s = re.sub(r"\([^)]*\)", "", str(c)).lower()
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def detect_columns(df, null_val=None):
+    """
+    Trả về (mode, x, y, v, zcol, scol):
+      - mode = "1D" nếu không có cột X, Y (vd file LAS hoặc core 1 giếng)
+      - mode = "2D" nếu có đủ X, Y
+      - Tự ưu tiên chọn biến V có dữ liệu hợp lệ (bỏ qua cột toàn -999.25).
+    """
     cols = list(df.columns)
-    low = {c: c.lower().replace("_", "").replace(" ", "") for c in cols}
+    low = {c: _norm_colname(c) for c in cols}
+
     xk = ["x", "easting", "east", "xcoord", "lon", "long", "longitude", "xutm", "e"]
     yk = ["y", "northing", "north", "ycoord", "lat", "latitude", "yutm", "n"]
-    zk = ["z", "depth", "tvd", "tvdss", "md", "elev", "elevation"]
+    zk = ["z", "dept", "depth", "tvd", "tvdss", "md", "elev", "elevation"]
     sk = ["seismic", "ai", "acoustic", "impedance", "seis", "drift", "secondary"]
     vk = ["poro", "phi", "por", "perm", "k", "ntg", "value", "sw", "vsh", "top"]
 
+    def _valid_count(col):
+        s = df[col].dropna().values
+        if null_val is not None and len(s) > 0:
+            s = s[~np.isclose(s, null_val)]
+        return len(s)
+
     x = next((c for c in cols if low[c] in xk), None)
     y = next((c for c in cols if low[c] in yk and c != x), None)
-    if x is None or y is None:
-        if len(cols) >= 2:
-            x, y = cols[0], cols[1]
-    rest = [c for c in cols if c not in (x, y)]
-    zcol = next((c for c in rest if low[c] in zk), None)
+    zcol = next((c for c in cols if low[c] in zk and c not in (x, y)), None)
+
+    # Xác định chế độ 1D hay 2D
+    if x is not None and y is not None:
+        mode = "2D"
+        rest = [c for c in cols if c not in (x, y)]
+    elif zcol is not None or len(cols) == 2:
+        mode = "1D"
+        if zcol is None:
+            zcol = cols[0]
+        x, y = None, None
+        rest = [c for c in cols if c != zcol]
+    else:
+        mode = "2D"
+        x, y = cols[0], cols[1]
+        rest = cols[2:]
+
     scol = next((c for c in rest if any(k in low[c] for k in sk) and c != zcol), None)
     v_cand = [c for c in rest if c not in (zcol, scol)]
-    v = next((c for c in v_cand if any(k in low[c] for k in vk)),
-             v_cand[0] if v_cand else (rest[0] if rest else None))
-    return x, y, v, zcol, scol
+    # Ưu tiên cột có ít nhất 5 giá trị hợp lệ (khác null_val)
+    v_nonempty = [c for c in v_cand if _valid_count(c) >= 5] or v_cand or rest
+    v = next((c for c in v_nonempty if any(k in low[c] for k in vk)),
+             v_nonempty[0] if v_nonempty else None)
+
+    return mode, x, y, v, zcol, scol
+
+
+def clean_data_1d(df, dcol, vcol, null_value=None, collapse_steps=False, drop_zeros=False):
+    """
+    Làm sạch dữ liệu giếng 1D theo độ sâu:
+      - Loại null_value (-999.25 / -999), NaN, Inf
+      - Tùy chọn loại giá trị 0.0 (vd đáy giếng core không có mẫu)
+      - Tùy chọn gộp các cặp đỉnh-đáy bậc thang Petrel (STEP=0) về trung điểm độ sâu
+    """
+    d = df[[dcol, vcol]].copy()
+    d.columns = ["DEPTH", "V"]
+    n_raw = len(d)
+    if null_value is not None:
+        d = d[~np.isclose(d["V"], null_value)]
+    if drop_zeros:
+        d = d[~np.isclose(d["V"], 0.0)]
+    d = d.replace([np.inf, -np.inf], np.nan).dropna()
+    n_valid = len(d)
+    d = d.sort_values("DEPTH").reset_index(drop=True)
+
+    n_step_merged = 0
+    if collapse_steps and len(d) > 1:
+        vals = d["V"].values
+        depths = d["DEPTH"].values
+        # Đánh dấu nhóm liên tiếp có cùng giá trị V
+        new_grp = np.concatenate([[True], ~np.isclose(vals[1:], vals[:-1], rtol=1e-6, atol=1e-9)])
+        grp_id = np.cumsum(new_grp)
+        d = pd.DataFrame({"DEPTH": depths, "V": vals, "_g": grp_id})
+        d = d.groupby("_g", as_index=False).agg({"DEPTH": "mean", "V": "first"})[["DEPTH", "V"]]
+        n_step_merged = n_valid - len(d)
+
+    # Gộp trùng chính xác độ sâu (nếu còn)
+    before_dup = len(d)
+    d = d.groupby("DEPTH", as_index=False)["V"].mean().sort_values("DEPTH").reset_index(drop=True)
+
+    info = {
+        "n_raw": n_raw,
+        "n_removed": n_raw - n_valid,
+        "n_step_merged": n_step_merged,
+        "n_dup_merged": before_dup - len(d),
+        "n": len(d),
+    }
+    return d, info
 
 
 def clean_data(df, xcol, ycol, vcol, null_value=None, zcol=None, scol=None):
-    """Làm sạch NaN/null, giữ thêm cột Z (3D) và S (địa chấn) nếu có."""
+    """Làm sạch dữ liệu 2D/3D."""
     pick = [xcol, ycol, vcol]
-    ren = [xcol, ycol, vcol]
     extra_names = []
     if zcol and zcol in df.columns and zcol not in pick:
         pick.append(zcol)
@@ -130,10 +290,8 @@ def clean_data(df, xcol, ycol, vcol, null_value=None, zcol=None, scol=None):
     d = d.replace([np.inf, -np.inf], np.nan).dropna()
     n_valid = len(d)
 
-    # Nếu không dùng 3D thì gộp trùng (X, Y); nếu có Z thì gộp trùng (X, Y, Z)
     grp = ["X", "Y", "Z"] if "Z" in d.columns else ["X", "Y"]
     d_3d = d.groupby(grp, as_index=False).mean()
-    # Bảng 2D (trung bình theo giếng tại mỗi X, Y) cho bản đồ 2D
     d_2d = d.groupby(["X", "Y"], as_index=False).mean()
 
     info = {
@@ -147,61 +305,39 @@ def clean_data(df, xcol, ycol, vcol, null_value=None, zcol=None, scol=None):
 
 
 def demo_data(n_wells=140, seed=42):
-    """
-    Dữ liệu dầu khí mô phỏng:
-    - Kênh trầm tích dị hướng theo phương NE-SW (Azimuth = 45°), Range chính ~1800m, phụ ~700m
-    - Giếng tập trung (clustered) ở vùng độ rỗng cao (sweet spot) để minh họa Declustering
-    - Có cột Z (độ sâu tầng vỉa) và SEISMIC (Trở kháng âm AI nghịch biến với PORO)
-    """
     rng = np.random.default_rng(seed)
-    # 60% giếng phân bố đều, 40% cụm quanh vùng triển vọng (X~3200, Y~2600)
     n_u = int(n_wells * 0.6)
     n_c = n_wells - n_u
     X = np.concatenate([rng.uniform(0, 5000, n_u), np.clip(rng.normal(3200, 650, n_c), 100, 4900)])
     Y = np.concatenate([rng.uniform(0, 4000, n_u), np.clip(rng.normal(2600, 550, n_c), 100, 3900)])
     Z = rng.uniform(2500.0, 2560.0, n_wells)
 
-    # Xoay trục theo Azimuth 45° (đông bắc - tây nam)
     th = np.deg2rad(45.0)
     u = X * np.sin(th) + Y * np.cos(th)
     v = X * np.cos(th) - Y * np.sin(th)
 
-    # Trường Gaussian dị hướng bằng Random Fourier Features (tương quan dọc theo u mạnh hơn v)
     K = 80
     wu = rng.normal(0, 1.0 / 1600.0, K)
     wv = rng.normal(0, 1.0 / 600.0, K)
     wz = rng.normal(0, 1.0 / 18.0, K)
     ph = rng.uniform(0, 2 * np.pi, K)
 
-    # Xu hướng vùng triển vọng + cấu trúc không gian
     sweet = 0.8 * np.exp(-(((X - 3200) / 1400) ** 2 + ((Y - 2600) / 1100) ** 2))
     field = np.sqrt(2 / K) * np.cos(np.outer(u, wu) + np.outer(v, wv) + np.outer(Z, wz) + ph).sum(1)
     poro = np.clip(0.15 + 0.045 * sweet + 0.032 * field + rng.normal(0, 0.006, n_wells), 0.03, 0.34)
     perm = np.exp(2.8 + 1.7 * (poro - 0.17) / 0.035 + rng.normal(0, 0.25, n_wells))
-    # Acoustic Impedance (g/cc * m/s): nghịch biến với độ rỗng (r ≈ -0.82)
     seismic_ai = 9500.0 - 14000.0 * poro + rng.normal(0, 260.0, n_wells)
 
     return pd.DataFrame({
-        "X": X.round(1),
-        "Y": Y.round(1),
-        "Z": Z.round(2),
-        "PORO": poro.round(4),
-        "PERM": perm.round(2),
-        "SEISMIC_AI": seismic_ai.round(1),
+        "X": X.round(1), "Y": Y.round(1), "Z": Z.round(2),
+        "PORO": poro.round(4), "PERM": perm.round(2), "SEISMIC_AI": seismic_ai.round(1),
     })
 
 
 # =====================================================================
-# 2. CELL DECLUSTERING (HIỆU CHỈNH LỆCH MẪU CỤM GIẾNG)
+# 2. CELL DECLUSTERING
 # =====================================================================
 def cell_declustering(xy, z, n_sizes=25, n_offsets=5, mode="min"):
-    """
-    Cell Declustering (Deutsch, 1989):
-      - Thử nhiều kích thước ô vuông L từ ~1/20 đến ~1/2 kích thước vùng
-      - Dịch chuyển gốc lưới n_offsets lần để tránh nhạy cảm vị trí biên
-      - mode='min': giếng tập trung ở vùng giá trị CAO -> chọn L làm trung bình nhỏ nhất
-      - mode='max': giếng tập trung ở vùng giá trị THẤP -> chọn L làm trung bình lớn nhất
-    """
     xy = np.asarray(xy, float)
     z = np.asarray(z, float)
     n = len(z)
@@ -220,11 +356,9 @@ def cell_declustering(xy, z, n_sizes=25, n_offsets=5, mode="min"):
             shift = (o / n_offsets) * L
             ix = np.floor((xy[:, 0] - (xmin - shift)) / L).astype(int)
             iy = np.floor((xy[:, 1] - (ymin - shift)) / L).astype(int)
-            # Mã hóa cặp (ix, iy) thành số nguyên duy nhất
             keys = ix * 1_000_003 + iy
             _, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
-            n_cells = len(counts)
-            w_acc += 1.0 / (n_cells * counts[inv])
+            w_acc += 1.0 / (len(counts) * counts[inv])
         w = w_acc / n_offsets
         w = w / w.sum()
         means[idx] = float(np.sum(w * z))
@@ -236,14 +370,9 @@ def cell_declustering(xy, z, n_sizes=25, n_offsets=5, mode="min"):
     d_var = float(np.sum(w_opt * (z - d_mean) ** 2))
 
     return {
-        "cell_sizes": sizes,
-        "means": means,
-        "opt_size": float(sizes[best_idx]),
-        "weights": w_opt,
-        "naive_mean": float(z.mean()),
-        "naive_std": float(z.std(ddof=1)),
-        "declust_mean": d_mean,
-        "declust_std": float(np.sqrt(max(d_var, 0.0))),
+        "cell_sizes": sizes, "means": means, "opt_size": float(sizes[best_idx]),
+        "weights": w_opt, "naive_mean": float(z.mean()), "naive_std": float(z.std(ddof=1)),
+        "declust_mean": d_mean, "declust_std": float(np.sqrt(max(d_var, 0.0))),
     }
 
 
@@ -284,8 +413,6 @@ def normality(z, alpha=0.05):
 
 
 class Transformer:
-    """Biến đổi về phân phối chuẩn và biến đổi ngược. Hỗ trợ trọng số declustering cho nscore."""
-
     def __init__(self, name, z, weights=None):
         z = np.asarray(z, float)
         self.name, self.shift, self.lam = name, 0.0, None
@@ -359,15 +486,16 @@ def auto_transform(z, weights=None):
 
 
 # =====================================================================
-# 4. VARIOGRAM: ĐẲNG HƯỚNG, DỊ HƯỚNG 2D, VÀ 3D (NGANG / ĐỨNG)
+# 4. VARIOGRAM: 1D / 2D ĐẲNG HƯỚNG / 2D DỊ HƯỚNG / 3D (NGANG-ĐỨNG)
 # =====================================================================
 def experimental_variogram(xy, z, n_lags, max_dist, min_pairs=5):
+    """Dùng được cho cả 2D (N, 2) và 1D (N, 2) với cột Y = 0."""
     d = pdist(xy)
     i, j = np.triu_indices(len(z), k=1)
     sq = (z[i] - z[j]) ** 2
     edges = np.linspace(0, max_dist, n_lags + 1)
     b = np.searchsorted(edges, d, side="right") - 1
-    ok = (d < max_dist) & (b >= 0)
+    ok = (d > 0) & (d < max_dist) & (b >= 0) & (b < n_lags)
     cnt = np.bincount(b[ok], minlength=n_lags)
     sd = np.bincount(b[ok], weights=d[ok], minlength=n_lags)
     sg = np.bincount(b[ok], weights=sq[ok], minlength=n_lags)
@@ -377,16 +505,12 @@ def experimental_variogram(xy, z, n_lags, max_dist, min_pairs=5):
 
 def directional_variogram(xy, z, azimuth_deg, tol_deg, n_lags, max_dist,
                           bandwidth=None, min_pairs=5):
-    """
-    Variogram dị hướng 2D theo góc phương vị (Azimuth: 0° = Bắc/+Y, 90° = Đông/+X).
-    """
     xy = np.asarray(xy, float)
     z = np.asarray(z, float)
     i, j = np.triu_indices(len(z), k=1)
     dx = xy[j, 0] - xy[i, 0]
     dy = xy[j, 1] - xy[i, 1]
     d = np.hypot(dx, dy)
-    # Góc phương vị [0, 180)
     ang = np.degrees(np.arctan2(dx, dy)) % 180.0
     az = azimuth_deg % 180.0
     diff = np.abs(ang - az)
@@ -411,11 +535,6 @@ def directional_variogram(xy, z, azimuth_deg, tol_deg, n_lags, max_dist,
 
 def variogram_3d(xyz, z, n_lags_h=12, max_dist_h=None, dz_tol=5.0,
                  n_lags_v=10, max_dist_v=None, dxy_tol=250.0, min_pairs=5):
-    """
-    Variogram 3D tách 2 phương:
-      - Phương ngang (Horizontal): |Δz| <= dz_tol, tính theo khoảng cách ngang h_xy
-      - Phương đứng (Vertical): h_xy <= dxy_tol, tính theo khoảng cách đứng |Δz|
-    """
     xyz = np.asarray(xyz, float)
     z = np.asarray(z, float)
     i, j = np.triu_indices(len(z), k=1)
@@ -452,11 +571,6 @@ def variogram_3d(xyz, z, n_lags_h=12, max_dist_h=None, dz_tol=5.0,
 
 
 def transform_anisotropy_coords(xy, azimuth_deg=0.0, aniso_ratio=1.0):
-    """
-    Biến đổi tọa độ 2D về không gian đẳng hướng tương đương.
-    aniso_ratio = range_major / range_minor >= 1.0.
-    Sau khi biến đổi, dùng trực tiếp mô hình đẳng hướng với range = range_major.
-    """
     if abs(aniso_ratio - 1.0) < 1e-6:
         return np.asarray(xy, float)
     xy = np.asarray(xy, float)
@@ -533,7 +647,7 @@ def fit_metrics(name, params, lags, gam, counts):
 
 
 # =====================================================================
-# 6. ORDINARY KRIGING (HỖ TRỢ DỊ HƯỚNG) & CROSS-VALIDATION NHANH
+# 6. ORDINARY KRIGING (1D / 2D) & CROSS-VALIDATION NHANH (DUBRULE)
 # =====================================================================
 def _solve(A, b):
     try:
@@ -580,7 +694,6 @@ def ordinary_kriging(xy, z, targets, model, params, neighbors=None,
 
 
 def cross_validation(xy, z, model, params, neighbors=None, azimuth_deg=0.0, aniso_ratio=1.0):
-    """Leave-one-out CV: dùng công thức Dubrule (1983) cho Global OK (nhanh hơn >30x)."""
     xy_t = transform_anisotropy_coords(xy, azimuth_deg, aniso_ratio)
     z = np.asarray(z, float)
     n = len(z)
@@ -633,14 +746,10 @@ def cross_validation(xy, z, model, params, neighbors=None, azimuth_deg=0.0, anis
 
 
 # =====================================================================
-# 7. KRIGING WITH EXTERNAL DRIFT (KED) & COLLOCATED CO-KRIGING (MM1)
+# 7. KED & COLLOCATED CO-KRIGING (MM1)
 # =====================================================================
 def kriging_external_drift(xy, z, s_obs, targets, s_targets, model, params,
                            neighbors=None, azimuth_deg=0.0, aniso_ratio=1.0):
-    """
-    Kriging with External Drift (KED): kết hợp dữ liệu giếng (z) với thuộc tính địa chấn (s).
-    Chuẩn hóa s nội bộ để đảm bảo ổn định số học.
-    """
     xy_t = transform_anisotropy_coords(xy, azimuth_deg, aniso_ratio)
     tg_t = transform_anisotropy_coords(targets, azimuth_deg, aniso_ratio)
     z = np.asarray(z, float)
@@ -694,11 +803,6 @@ def kriging_external_drift(xy, z, s_obs, targets, s_targets, model, params,
 
 def collocated_cokriging(xy, z, s_obs, targets, s_targets, model, params,
                          neighbors=20, azimuth_deg=0.0, aniso_ratio=1.0):
-    """
-    Simple Collocated Co-Kriging (Markov Model 1 - GSLIB):
-    Dùng hệ số tương quan Pearson ρ giữa biến giếng và biến phụ (địa chấn).
-    Ma trận luôn xác định dương với |ρ| < 1.
-    """
     xy_t = transform_anisotropy_coords(xy, azimuth_deg, aniso_ratio)
     tg_t = transform_anisotropy_coords(targets, azimuth_deg, aniso_ratio)
     z = np.asarray(z, float)
@@ -751,12 +855,6 @@ def sequential_gaussian_simulation(xy, z_raw, targets, model, params_nscore,
                                    n_realizations=30, max_neighbors=12,
                                    azimuth_deg=0.0, aniso_ratio=1.0,
                                    weights=None, seed=42, progress_cb=None):
-    """
-    Sequential Gaussian Simulation (SGS) trong không gian Normal Score:
-      - Simple Kriging (mean = 0, sill chuẩn hóa = 1)
-      - Mỗi realization sinh theo đường đi ngẫu nhiên trên lưới mục tiêu
-      - Biến đổi ngược về đơn vị gốc -> tính E-type, Std, P90/P50/P10
-    """
     tr = Transformer("nscore", z_raw, weights=weights)
     y_obs = tr.y
     xy_t = transform_anisotropy_coords(xy, azimuth_deg, aniso_ratio)
@@ -770,7 +868,6 @@ def sequential_gaussian_simulation(xy, z_raw, targets, model, params_nscore,
     rng = np.random.default_rng(seed)
     reals_raw = np.empty((n_realizations, m), dtype=float)
 
-    # Cấp phát sẵn bộ nhớ cho tập điểm điều kiện (obs + các điểm đã mô phỏng)
     cond_xy = np.empty((n_obs + m, 2), dtype=float)
     cond_y = np.empty(n_obs + m, dtype=float)
     cond_xy[:n_obs] = xy_t
@@ -781,16 +878,12 @@ def sequential_gaussian_simulation(xy, z_raw, targets, model, params_nscore,
         y_sim = np.empty(m, dtype=float)
         n_cond = n_obs
 
-        for step, node in enumerate(path):
+        for node in path:
             pt = tg_t[node]
-            # Tìm k lân cận gần nhất (vectorized argpartition nhanh hơn rebuild KDTree)
             diff = cond_xy[:n_cond] - pt
             d2 = diff[:, 0] ** 2 + diff[:, 1] ** 2
             k = min(max_neighbors, n_cond)
-            if k < n_cond:
-                ii = np.argpartition(d2, k)[:k]
-            else:
-                ii = np.arange(n_cond)
+            ii = np.argpartition(d2, k)[:k] if k < n_cond else np.arange(n_cond)
 
             P = cond_xy[ii]
             d_pt = np.sqrt(d2[ii])
@@ -818,29 +911,19 @@ def sequential_gaussian_simulation(xy, z_raw, targets, model, params_nscore,
         "realizations": reals_raw,
         "etype": np.mean(reals_raw, axis=0),
         "std": np.std(reals_raw, axis=0, ddof=1),
-        "p90_map": np.percentile(reals_raw, 10, axis=0),  # SPE-PRMS: P90 = 10th percentile
+        "p90_map": np.percentile(reals_raw, 10, axis=0),
         "p50_map": np.percentile(reals_raw, 50, axis=0),
-        "p10_map": np.percentile(reals_raw, 90, axis=0),  # SPE-PRMS: P10 = 90th percentile
+        "p10_map": np.percentile(reals_raw, 90, axis=0),
     }
 
 
 def compute_stoiip_distribution(reals_poro, area_m2, thickness_m, ntg, sw, bo):
-    """
-    Tính phân bố trữ lượng dầu tại chỗ STOIIP (m³ và MMSTB) từ các realization độ rỗng.
-    Quy ước SPE-PRMS:
-      - P90 (10th percentile): mức tin cậy 90% (trữ lượng thực tế >= P90)
-      - P50 (50th percentile): ước lượng tốt nhất (trung vị)
-      - P10 (90th percentile): mức lạc quan 10%
-    """
     mean_phi = np.nanmean(reals_poro, axis=1)
-    # Nếu người dùng nhập độ rỗng theo % (> 1), tự đổi sang phân số
     scale = 0.01 if np.nanmedian(mean_phi) > 1.0 else 1.0
     stoiip_m3 = (area_m2 * thickness_m * ntg * (mean_phi * scale) * (1.0 - sw)) / bo
     stoiip_mmstb = stoiip_m3 * 6.28981 / 1e6
     return {
-        "stoiip_m3": stoiip_m3,
-        "stoiip_mmstb": stoiip_mmstb,
-        "mean_phi": mean_phi,
+        "stoiip_m3": stoiip_m3, "stoiip_mmstb": stoiip_mmstb, "mean_phi": mean_phi,
         "P90_m3": float(np.percentile(stoiip_m3, 10)),
         "P50_m3": float(np.percentile(stoiip_m3, 50)),
         "P10_m3": float(np.percentile(stoiip_m3, 90)),
