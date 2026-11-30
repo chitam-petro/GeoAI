@@ -807,13 +807,13 @@ def transform_anisotropy_coords_3d(xyz, azimuth_deg=0.0,
 
 def ordinary_kriging_3d(xyz, values, targets, model, params, neighbors=20,
                         azimuth_deg=0.0, horizontal_aniso_ratio=1.0,
-                        vertical_aniso_ratio=1.0, chunk=512):
+                        vertical_aniso_ratio=1.0, chunk=512, mask_dist=None):
     """Ordinary Kriging on XYZ coordinates with geometric 3D anisotropy.
 
     ``params`` follows the existing convention (nugget, partial sill, range)
     and is normally taken from the horizontal 3D variogram fit. The vertical
     anisotropy ratio is computed as horizontal_range / vertical_range.
-    A local-neighborhood solver is used by default to keep 3D grids practical.
+    Exact interpolation is enforced at coincident sample locations.
     """
     xyz = np.asarray(xyz, dtype=float)
     values = np.asarray(values, dtype=float).reshape(-1)
@@ -832,8 +832,6 @@ def ordinary_kriging_3d(xyz, values, targets, model, params, neighbors=20,
         raise ValueError("Dữ liệu XYZ, giá trị mẫu và điểm đích phải hữu hạn.")
     if model == "Pure Nugget":
         # Independent samples contain no spatial continuity to support a map.
-        # Return the global mean and the nugget variance without claiming a
-        # spatially structured estimate.
         return (np.full(len(targets), float(np.mean(values))),
                 np.full(len(targets), max(float(params[0]), 0.0)))
     if not np.isfinite(float(params[2])) or float(params[2]) <= 0:
@@ -850,6 +848,11 @@ def ordinary_kriging_3d(xyz, values, targets, model, params, neighbors=20,
     variance = np.empty(m, dtype=float)
     gamma = lambda h: gamma_model(model, params, h)
 
+    # Check coincident sample locations for exact interpolation
+    tree_all = cKDTree(xyz_t)
+    d_nearest, idx_nearest = tree_all.query(targets_t, k=1)
+    coincident = d_nearest <= 1e-12
+
     if neighbors is None or int(neighbors) >= n:
         A = np.ones((n + 1, n + 1), dtype=float)
         A[:n, :n] = gamma(cdist(xyz_t, xyz_t))
@@ -864,20 +867,107 @@ def ordinary_kriging_3d(xyz, values, targets, model, params, neighbors=20,
             variance[start:stop] = np.sum(weights * g_target, axis=0) + solution[n]
     else:
         k = max(4, min(int(neighbors), n))
-        tree = cKDTree(xyz_t)
-        _, indices = tree.query(targets_t, k=k)
-        indices = np.asarray(indices).reshape(m, k)
-        for q, idx in enumerate(indices):
+        dists, indices = tree_all.query(targets_t, k=k)
+        dists = np.asarray(dists, dtype=float).reshape(m, k)
+        indices = np.asarray(indices, dtype=int).reshape(m, k)
+        for q in range(m):
+            if coincident[q]:
+                estimate[q] = values[idx_nearest[q]]
+                variance[q] = 0.0
+                continue
+            idx = indices[q]
             points = xyz_t[idx]
             A = np.ones((k + 1, k + 1), dtype=float)
             A[:k, :k] = gamma(cdist(points, points))
             A[k, k] = 0.0
-            g_target = gamma(np.linalg.norm(points - targets_t[q], axis=1))
+            g_target = gamma(dists[q])
             solution = _solve(A, np.append(g_target, 1.0))
             estimate[q] = solution[:k] @ values[idx]
             variance[q] = solution[:k] @ g_target + solution[k]
 
-    return estimate, np.maximum(variance, 0.0)
+    if np.any(coincident):
+        estimate[coincident] = values[idx_nearest[coincident]]
+        variance[coincident] = 0.0
+
+    variance = np.maximum(variance, 0.0)
+    if mask_dist is not None and np.isfinite(float(mask_dist)) and float(mask_dist) > 0:
+        out = d_nearest > float(mask_dist)
+        estimate[out] = np.nan
+        variance[out] = np.nan
+    return estimate, variance
+
+
+def cross_validation_3d(xyz, values, model, params, neighbors=20,
+                        azimuth_deg=0.0, horizontal_aniso_ratio=1.0,
+                        vertical_aniso_ratio=1.0):
+    """Leave-One-Out Cross-Validation for 3D Ordinary Kriging."""
+    xyz = np.asarray(xyz, dtype=float)
+    values = np.asarray(values, dtype=float).reshape(-1)
+    n = len(values)
+    if n < 5:
+        raise ValueError("Cross-Validation 3D cần tối thiểu 5 điểm mẫu XYZ.")
+
+    xyz_t = transform_anisotropy_coords_3d(
+        xyz, azimuth_deg, horizontal_aniso_ratio, vertical_aniso_ratio
+    )
+    g = lambda h: gamma_model(model, params, h)
+
+    used_fast = False
+    if (neighbors is None or int(neighbors) >= n) and n <= 800:
+        A = np.ones((n + 1, n + 1), dtype=float)
+        A[:n, :n] = g(cdist(xyz_t, xyz_t))
+        A[n, n] = 0.0
+        try:
+            B = np.linalg.inv(A)
+            z_ext = np.append(values, 0.0)
+            Bz = B @ z_ext
+            diag = B[:n, :n].diagonal()
+            if np.all(diag < -1e-12):
+                pred = values - Bz[:n] / diag
+                var = -1.0 / diag
+                used_fast = True
+        except np.linalg.LinAlgError:
+            used_fast = False
+
+    if not used_fast:
+        k = max(4, min(int(neighbors) if neighbors else n - 1, n - 1))
+        _, idx_all = cKDTree(xyz_t).query(xyz_t, k=k + 1)
+        pred = np.empty(n, dtype=float)
+        var = np.empty(n, dtype=float)
+        for i in range(n):
+            ii = idx_all[i]
+            ii = ii[ii != i][:k]
+            P = xyz_t[ii]
+            A = np.ones((len(ii) + 1, len(ii) + 1), dtype=float)
+            A[:len(ii), :len(ii)] = g(cdist(P, P))
+            A[len(ii), len(ii)] = 0.0
+            gt = g(np.linalg.norm(P - xyz_t[i], axis=1))
+            sol = _solve(A, np.append(gt, 1.0))
+            pred[i] = sol[:len(ii)] @ values[ii]
+            var[i] = max(float(sol[:len(ii)] @ gt + sol[len(ii)]), 0.0)
+
+    var = np.maximum(var, 0.0)
+    err = pred - values
+    std_err = err / np.sqrt(np.maximum(var, 1e-12))
+    r = float(np.corrcoef(pred, values)[0, 1]) if np.std(pred) > 0 and np.std(values) > 0 else 0.0
+
+    # Pure Nugget LOO baseline (mean of remaining n-1 points)
+    total_sum = float(np.sum(values))
+    pn_pred = (total_sum - values) / (n - 1)
+    pn_rmse = float(np.sqrt(np.mean((pn_pred - values) ** 2)))
+    cv_rmse = float(np.sqrt(np.mean(err ** 2)))
+    skill = 100.0 * (1.0 - cv_rmse / max(pn_rmse, 1e-12))
+
+    metrics = {
+        "CV ME": float(err.mean()),
+        "CV RMSE": cv_rmse,
+        "CV MAE": float(np.abs(err).mean()),
+        "MSDR": float((std_err ** 2).mean()),
+        "CV R²": float(r ** 2),
+        "CV RMSE Pure Nugget": pn_rmse,
+        "CV Skill vs Pure Nugget (%)": float(skill),
+    }
+    return pred, var, metrics
 
 
 def cross_validation(xy, z, model, params, neighbors=None, azimuth_deg=0.0, aniso_ratio=1.0):
@@ -1191,3 +1281,14 @@ def make_grid(xy, nx, ny, pad_frac=0.0):
 def distance_mask(xy, targets, max_d):
     d, _ = cKDTree(xy).query(targets)
     return d <= max_d
+
+def distance_mask_3d(xyz, targets, max_d, azimuth_deg=0.0,
+                     horizontal_aniso_ratio=1.0, vertical_aniso_ratio=1.0):
+    xyz_t = transform_anisotropy_coords_3d(
+        xyz, azimuth_deg, horizontal_aniso_ratio, vertical_aniso_ratio
+    )
+    tg_t = transform_anisotropy_coords_3d(
+        targets, azimuth_deg, horizontal_aniso_ratio, vertical_aniso_ratio
+    )
+    d, _ = cKDTree(xyz_t).query(tg_t)
+    return d <= float(max_d)

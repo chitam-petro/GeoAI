@@ -1,5 +1,5 @@
 """
-app.py - PyGeoStat Pro: Ứng dụng Địa thống kê Dầu khí (hỗ trợ 2D/3D và 1D LAS/GSLIB)
+app.py - PyGeoStat Pro: Ứng dụng Địa thống kê Dầu khí & Mô phỏng Vỉa 2D/3D (hỗ trợ 1D LAS/GSLIB)
 Chạy:  streamlit run app.py
 """
 import numpy as np
@@ -12,8 +12,8 @@ from scipy import stats
 import geostat_core as gc
 import report_generator as rg
 
-st.set_page_config(page_title="PyGeoStat Pro – Petroleum Geostatistics", layout="wide")
-st.title("PyGeoStat Pro – Địa thống kê Dầu khí & Mô hình hóa Vỉa")
+st.set_page_config(page_title="PyGeoStat Pro – Petroleum Geostatistics 3D", layout="wide")
+st.title("PyGeoStat Pro – Địa thống kê Dầu khí & Mô phỏng Vỉa 3D")
 
 TRANSFORM_LABEL = {
     "none": "Không biến đổi",
@@ -21,6 +21,24 @@ TRANSFORM_LABEL = {
     "sqrt": "Căn bậc hai",
     "boxcox": "Box-Cox",
     "nscore": "Normal score",
+}
+
+COLORSCALES_3D = [
+    "Viridis", "Turbo", "Plasma", "Inferno", "Jet", "Portland", "Cividis", "RdYlBu_r", "Spectral_r"
+]
+
+LIGHTING_PRESETS = {
+    "Địa chất tiêu chuẩn": dict(ambient=0.55, diffuse=0.80, specular=0.35, roughness=0.45, fresnel=0.25),
+    "Tương phản nổi khối": dict(ambient=0.35, diffuse=0.92, specular=0.65, roughness=0.25, fresnel=0.45),
+    "Mềm dịu": dict(ambient=0.75, diffuse=0.65, specular=0.15, roughness=0.70, fresnel=0.10),
+}
+
+CAMERA_PRESETS = {
+    "Phối cảnh Isometric": dict(eye=dict(x=1.65, y=1.65, z=1.15)),
+    "Góc nghiêng thấp": dict(eye=dict(x=1.95, y=1.35, z=0.55)),
+    "Nhìn từ trên (XY)": dict(eye=dict(x=0.01, y=0.01, z=2.45)),
+    "Mặt cắt chính diện (XZ)": dict(eye=dict(x=0.01, y=-2.35, z=0.25)),
+    "Mặt cắt bên (YZ)": dict(eye=dict(x=2.35, y=0.01, z=0.25)),
 }
 
 
@@ -45,8 +63,8 @@ def run_kriging(xy, z, model, params, nx, ny, pad, neighbors, mask_dist, az, ani
 
 
 @st.cache_data(show_spinner=False, max_entries=4)
-def run_kriging_3d(xyz, values, model, params, nx, ny, nz, neighbors, az, h_ratio, v_ratio):
-    """Tạo lưới XYZ và nội suy Ordinary Kriging 3D có dị hướng hình học."""
+def run_kriging_3d(xyz, values, model, params, nx, ny, nz, neighbors, az, h_ratio, v_ratio, mask_dist=None):
+    """Tạo lưới XYZ từ miền mẫu thực và nội suy Ordinary Kriging 3D có dị hướng hình học."""
     xyz = np.asarray(xyz, dtype=float)
     values = np.asarray(values, dtype=float)
     gx = np.linspace(float(xyz[:, 0].min()), float(xyz[:, 0].max()), int(nx))
@@ -57,10 +75,19 @@ def run_kriging_3d(xyz, values, model, params, nx, ny, nz, neighbors, az, h_rati
     estimate, variance = gc.ordinary_kriging_3d(
         xyz, values, targets, model, params, neighbors=int(neighbors),
         azimuth_deg=float(az), horizontal_aniso_ratio=float(h_ratio),
-        vertical_aniso_ratio=float(v_ratio),
+        vertical_aniso_ratio=float(v_ratio), mask_dist=mask_dist,
     )
     shape = (len(gy), len(gx), len(gz))
     return gx, gy, gz, estimate.reshape(shape), variance.reshape(shape)
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def run_cv_3d(xyz, values, model, params, neighbors, az, h_ratio, v_ratio):
+    return gc.cross_validation_3d(
+        xyz, values, model, params, neighbors=int(neighbors),
+        azimuth_deg=float(az), horizontal_aniso_ratio=float(h_ratio),
+        vertical_aniso_ratio=float(v_ratio),
+    )
 
 
 # ---------------------------------------------------------------- SIDEBAR: NẠP DỮ LIỆU
@@ -100,7 +127,6 @@ cols = list(raw_df.columns)
 
 with st.sidebar:
     mode_opts = ["1D (Theo độ sâu – 1 giếng)", "2D / 3D (Bản đồ nhiều giếng)"]
-    # Nếu chỉ có 2 cột thì bắt buộc 1D
     if raw_df.shape[1] < 3:
         mode = "1D"
         st.info("Tự động chạy chế độ **1D theo độ sâu** (file có 2 cột).")
@@ -130,7 +156,7 @@ with st.sidebar:
         vcol = st.selectbox("Biến mục tiêu (V)", vopts, index=vopts.index(dv) if dv in vopts else 0)
 
         z_opts = ["(Không có)"] + [c for c in cols if c not in (xcol, ycol, vcol)]
-        zcol_sel = st.selectbox("Cột độ sâu Z (cho 3D Variogram)", z_opts,
+        zcol_sel = st.selectbox("Cột độ sâu Z (cho Variogram 3D & Mô phỏng 3D)", z_opts,
                                 index=z_opts.index(dz) if dz in z_opts else 0)
         zcol = None if zcol_sel == "(Không có)" else zcol_sel
 
@@ -152,7 +178,7 @@ if mode == "1D":
     if info["n"] < 10:
         st.error(
             f"Cột **{vcol}** chỉ còn **{info['n']}** điểm hợp lệ sau khi lọc `{null_val}`. "
-            "Hãy chọn cột khác có dữ liệu thực (vd `PoroPetrophysic` hoặc `PermPetrophysic`)."
+            "Hãy chọn cột khác có dữ liệu thực."
         )
         st.stop()
 
@@ -257,13 +283,14 @@ if mode == "1D":
         best = str(fit_tab.loc[fit_tab["Đề xuất"] == "CÓ", "Mô hình"].iloc[0])
         st.markdown(f"🏆 **Mô hình đề xuất (1D): {best}**")
         if best == "Pure Nugget":
-            st.warning("Không tìm thấy mô hình có cấu trúc không gian cải thiện CV RMSE ít nhất 1% so với Pure Nugget. Không nên diễn giải Range hoặc khẳng định có tính liên tục không gian.")
+            st.warning("Không tìm thấy mô hình cấu trúc cải thiện CV RMSE ≥ 1% so với Pure Nugget.")
         else:
             st.success("Mô hình cấu trúc được chấp nhận vì cải thiện CV RMSE so với Pure Nugget và Range đạt điều kiện nhận dạng.")
         show = fit_tab.drop(columns=["|MSDR-1|"]).set_index("Mô hình")
         st.dataframe(show.style.format({
             "Nugget": "{:.4g}", "Partial sill": "{:.4g}", "Sill": "{:.4g}", "Range": "{:.2f}",
-            "Nugget/Sill (%)": "{:.1f}", "R²": "{:.3f}", "RSS": "{:.4g}", "WLS": "{:.4g}", "Variogram RMSE": "{:.4g}", "AIC": "{:.3f}", "BIC": "{:.3f}",
+            "Nugget/Sill (%)": "{:.1f}", "R²": "{:.3f}", "RSS": "{:.4g}", "WLS": "{:.4g}",
+            "Variogram RMSE": "{:.4g}", "AIC": "{:.3f}", "BIC": "{:.3f}",
             "CV ME": "{:.4g}", "CV RMSE": "{:.4g}", "CV MAE": "{:.4g}", "MSDR": "{:.3f}", "CV R²": "{:.3f}",
         }, na_rep="N/A"), width="stretch")
 
@@ -297,6 +324,10 @@ if mode == "1D":
         hi_orig = tr.inverse(est_tr + 1.96 * std_1d)
         lo_orig = tr.inverse(est_tr - 1.96 * std_1d)
 
+        st.session_state["krig_1d"] = {
+            "depth": d_grid, "estimate": est_orig, "low": lo_orig, "high": hi_orig, "std": std_1d, "model": model,
+        }
+
         fig_k1 = go.Figure()
         fig_k1.add_scatter(x=hi_orig, y=d_grid, mode="lines", line=dict(width=0), showlegend=False)
         fig_k1.add_scatter(x=lo_orig, y=d_grid, mode="lines", line=dict(width=0),
@@ -320,12 +351,16 @@ if mode == "1D":
     with t6:
         st.subheader("Xuất Báo cáo Phân tích Địa thống kê 1D (.docx) – 2 Phiên bản (VI / EN)")
         ctx_1d = {
+            "analysis_mode": "1D",
             "project_name": f"{project_name} (1D Vertical Analysis)",
             "vcol": vcol, "info": info, "xy": xy_1d, "z_raw": z_raw, "z_tr": z,
-            "tname": TRANSFORM_LABEL[tname], "nm_raw": nm, "nm_tr": nm2,
-            "declust": None, "lags": lags, "gam": gam,
-            "fit_tab": fit_tab, "fit_params": fit_params, "best_model": best, "max_dist": max_dist,
-            "aniso": None, "v3d": None, "krig": None, "sec_krig": None, "sgs": None, "vol": None,
+            "tname": TRANSFORM_LABEL[tname], "nm_raw": nm, "nm_tr": nm2, "auto_tab": auto_tab,
+            "declust": None, "lags": lags, "gam": gam, "counts": counts,
+            "fit_tab": fit_tab, "fit_params": fit_params, "fit_cv": fit_cv,
+            "best_model": best, "selected_model": model, "max_dist": max_dist,
+            "aniso": None, "v3d": None, "krig": None, "krig_1d": st.session_state.get("krig_1d"),
+            "sec_krig": None, "sgs": None, "vol": None, "krig3d": None,
+            "coordinate_names": [dcol],
         }
         if st.button("⚙️ Tạo đồng thời 2 bản Báo cáo Word (VI + EN)", type="primary"):
             with st.spinner("Đang biên soạn 2 file .docx…"):
@@ -335,11 +370,9 @@ if mode == "1D":
         if "docx_vi_1d" in st.session_state and "docx_en_1d" in st.session_state:
             b1, b2 = st.columns(2)
             b1.download_button("⬇️ Tải Báo cáo Tiếng Việt (.docx)", st.session_state["docx_vi_1d"],
-                               f"BaoCao_1D_{vcol}_VI.docx",
-                               "application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch")
+                               rg.build_report_filename(ctx_1d, lang="vi"), rg.DOCX_MIME, width="stretch")
             b2.download_button("⬇️ Download English Report (.docx)", st.session_state["docx_en_1d"],
-                               f"Geostat_1D_Report_{vcol}_EN.docx",
-                               "application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch")
+                               rg.build_report_filename(ctx_1d, lang="en"), rg.DOCX_MIME, width="stretch")
 
     st.stop()
 
@@ -368,7 +401,7 @@ data_sig = (
     float(z_raw.sum()), float(np.square(xy).sum()), xyzv_signature,
 )
 if st.session_state.get("data_sig") != data_sig:
-    for k in ("krig", "sec_krig", "sgs", "vol", "aniso", "v3d", "krig3d"):
+    for k in ("krig", "sec_krig", "sgs", "vol", "vol_params", "aniso", "v3d", "krig3d", "docx_vi", "docx_en"):
         st.session_state.pop(k, None)
     st.session_state["data_sig"] = data_sig
 
@@ -380,8 +413,8 @@ tabs = st.tabs([
     "🗺️ Ordinary Kriging",
     "🛰️ KED & Co-Kriging",
     "🎲 SGS & Trữ lượng P10/P50/P90",
+    "🌐 Mô phỏng 3D vỉa",
     "📑 Xuất Báo cáo (VI / EN)",
-    "🌐 Mô hình 3D vỉa",
 ])
 
 # TAB 1: DỮ LIỆU & DECLUSTERING
@@ -416,7 +449,7 @@ with tabs[0]:
         marker=dict(color=data_2d["V"], colorscale="Viridis", size=9, showscale=True,
                     colorbar=dict(title=vcol), line=dict(width=0.5, color="black")),
     ))
-    fig_loc.update_layout(title="Vị trí các giếng mẫu", height=420, yaxis=dict(scaleanchor="x"),
+    fig_loc.update_layout(title="Vị trí các giếng mẫu thực", height=420, yaxis=dict(scaleanchor="x"),
                           xaxis_title=xcol, yaxis_title=ycol)
     col_map.plotly_chart(fig_loc, width="stretch")
 
@@ -537,6 +570,7 @@ with tabs[2]:
                 maj_lags=ml, maj_gam=mg, maj_p=p_maj,
                 min_lags=nl, min_gam=ng, min_p=p_min,
                 a_maj=float(p_maj[2]), a_min=float(p_min[2]), ratio=float(ratio_est),
+                applied=bool(use_aniso_krig),
             )
         else:
             st.warning("Chưa đủ cặp điểm ở một trong hai phương. Hãy tăng dung sai góc hoặc giảm số cặp tối thiểu.")
@@ -601,13 +635,14 @@ with tabs[3]:
     best = str(fit_tab.loc[fit_tab["Đề xuất"] == "CÓ", "Mô hình"].iloc[0])
     st.markdown(f"🏆 **Mô hình đề xuất: {best}**")
     if best == "Pure Nugget":
-        st.warning("Các mô hình có cấu trúc không cải thiện CV RMSE ít nhất 1% so với Pure Nugget hoặc Range chưa được nhận dạng đủ tin cậy. Kết quả hiện tại không cung cấp bằng chứng đủ mạnh về tính liên tục không gian.")
+        st.warning("Các mô hình cấu trúc không cải thiện CV RMSE ≥ 1% so với Pure Nugget hoặc Range chưa đủ tin cậy.")
     else:
         st.success("Mô hình cấu trúc được chấp nhận vì cải thiện CV RMSE so với Pure Nugget và Range đạt điều kiện nhận dạng.")
     show = fit_tab.drop(columns=["|MSDR-1|"]).set_index("Mô hình")
     st.dataframe(show.style.format({
         "Nugget": "{:.4g}", "Partial sill": "{:.4g}", "Sill": "{:.4g}", "Range": "{:.1f}",
-        "Nugget/Sill (%)": "{:.1f}", "R²": "{:.3f}", "RSS": "{:.4g}", "WLS": "{:.4g}", "Variogram RMSE": "{:.4g}", "AIC": "{:.3f}", "BIC": "{:.3f}",
+        "Nugget/Sill (%)": "{:.1f}", "R²": "{:.3f}", "RSS": "{:.4g}", "WLS": "{:.4g}",
+        "Variogram RMSE": "{:.4g}", "AIC": "{:.3f}", "BIC": "{:.3f}",
         "CV ME": "{:.4g}", "CV RMSE": "{:.4g}", "CV MAE": "{:.4g}", "MSDR": "{:.3f}", "CV R²": "{:.3f}",
     }, na_rep="N/A"), width="stretch")
 
@@ -761,6 +796,9 @@ with tabs[6]:
         st.session_state["vol"] = gc.compute_stoiip_distribution(
             sgs_out["realizations"], area_auto, thickness, ntg, sw, bo
         )
+        st.session_state["vol_params"] = {
+            "area": area_auto, "thickness": thickness, "ntg": ntg, "sw": sw, "bo": bo,
+        }
 
     if "sgs" in st.session_state and "vol" in st.session_state:
         sgs = st.session_state["sgs"]
@@ -787,89 +825,35 @@ with tabs[6]:
         fig_vol.update_layout(title="Phân bố xác suất trữ lượng STOIIP (MMSTB)", height=360, xaxis_title="STOIIP (MMSTB)", yaxis_title="Tần suất")
         st.plotly_chart(fig_vol, width="stretch")
 
-# TAB 8: XUẤT BÁO CÁO SONG NGỮ
+# TAB 8: MÔ PHỎNG 3D VỈA (ISOSURFACE, VOLUME, LÁT CẮT Z CÓ ĐƯỜNG ĐỒNG MỨC, KRIGING 3D + CV 3D)
 with tabs[7]:
-    st.subheader("Xuất Báo cáo Kỹ thuật Địa thống kê (.docx) – 2 Phiên bản (Tiếng Việt & Tiếng Anh)")
-    ctx = {
-        "project_name": project_name, "vcol": vcol, "info": info, "xy": xy, "z_raw": z_raw, "z_tr": z,
-        "tname": TRANSFORM_LABEL[tname], "nm_raw": nm, "nm_tr": nm2, "declust": declust,
-        "lags": lags, "gam": gam, "fit_tab": fit_tab, "fit_params": fit_params, "best_model": best,
-        "max_dist": max_dist, "aniso": st.session_state.get("aniso"), "v3d": st.session_state.get("v3d"),
-        "krig": st.session_state.get("krig"), "sec_krig": st.session_state.get("sec_krig"),
-        "sgs": st.session_state.get("sgs"), "vol": st.session_state.get("vol"),
-    }
-    if st.button("⚙️ Tạo đồng thời 2 bản Báo cáo Word (VI + EN)", type="primary"):
-        with st.spinner("Đang vẽ biểu đồ 300 DPI và biên soạn 2 file .docx…"):
-            st.session_state["docx_vi"] = rg.build_report_docx(ctx, lang="vi")
-            st.session_state["docx_en"] = rg.build_report_docx(ctx, lang="en")
-        st.success("Đã tạo xong cả 2 phiên bản báo cáo!")
-
-    if "docx_vi" in st.session_state and "docx_en" in st.session_state:
-        b1, b2 = st.columns(2)
-        b1.download_button(
-            "⬇️ Tải Báo cáo Tiếng Việt (.docx)", data=st.session_state["docx_vi"],
-            file_name=f"BaoCao_DiaThongKe_{vcol}_VI.docx",
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch",
-        )
-        b2.download_button(
-            "⬇️ Download English Report (.docx)", data=st.session_state["docx_en"],
-            file_name=f"Geostatistical_Report_{vcol}_EN.docx",
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch",
-        )
-
-# TAB 9: TRỰC QUAN HÓA KHÔNG GIAN 3D & KRIGING 3D
-with tabs[8]:
-    st.subheader("Mô hình không gian vỉa 3D – XYZ, Kriging và lát cắt")
+    st.subheader("Mô phỏng không gian vỉa 3D – Ordinary Kriging 3D, Isosurface, Volume & Lát cắt Z")
     if zcol is None or "Z" not in data_3d.columns:
-        st.info("Để dựng mô hình 3D thực, hãy chọn cột **Z / Depth / TVD** trong phần dữ liệu đầu vào ở thanh bên trái. Dữ liệu chỉ có X–Y sẽ không đủ thông tin để dựng thể tích XYZ.")
-    elif len(data_3d) < 4:
-        st.warning(f"Chỉ có {len(data_3d)} vị trí XYZ hợp lệ. Cần tối thiểu 4 vị trí 3D để nội suy không gian.")
+        st.info(
+            "Để dựng mô hình 3D thực, hãy chọn cột **Z / Depth / TVD** ở thanh bên trái. "
+            "Ứng dụng tuyệt đối không tự thêm điểm đo hoặc giếng giả khi dữ liệu thiếu tọa độ Z."
+        )
+    elif len(data_3d) < 5:
+        st.warning(f"Chỉ có {len(data_3d)} vị trí XYZ hợp lệ. Cần tối thiểu 5 vị trí 3D thực để nội suy và kiểm định Kriging 3D.")
     else:
         xyz_3d = data_3d[["X", "Y", "Z"]].to_numpy(dtype=float)
         values_3d_raw = data_3d["V"].to_numpy(dtype=float)
         z_name = str(zcol)
-        z_name_norm = z_name.lower()
-        depth_axis_default = any(token in z_name_norm for token in ("depth", "dept", "tvd", "tvdss", "md"))
+        depth_axis_default = any(tok in z_name.lower() for tok in ("depth", "dept", "tvd", "tvdss", "md"))
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Số mẫu XYZ", f"{len(data_3d):,}")
-        m2.metric("X range", f"{np.ptp(xyz_3d[:, 0]):.3g}")
-        m3.metric("Y range", f"{np.ptp(xyz_3d[:, 1]):.3g}")
-        m4.metric("Z range", f"{np.ptp(xyz_3d[:, 2]):.3g}")
+        m1.metric("Số mẫu XYZ thực", f"{len(data_3d):,}")
+        m2.metric("Biên độ X", f"{np.ptp(xyz_3d[:, 0]):.3g}")
+        m3.metric("Biên độ Y", f"{np.ptp(xyz_3d[:, 1]):.3g}")
+        m4.metric(f"Biên độ {z_name}", f"{np.ptp(xyz_3d[:, 2]):.3g}")
 
-        c_view, c_depth = st.columns([1, 1])
-        reverse_depth = c_depth.checkbox("Đảo trục Z (độ sâu tăng xuống)", value=depth_axis_default)
-        point_size = c_view.slider("Kích thước điểm mẫu 3D", 2, 10, 5)
-        fig_xyz = go.Figure()
-        fig_xyz.add_trace(go.Scatter3d(
-            x=xyz_3d[:, 0], y=xyz_3d[:, 1], z=xyz_3d[:, 2],
-            mode="markers",
-            marker=dict(
-                size=point_size, color=values_3d_raw, colorscale="Viridis",
-                opacity=0.9, showscale=True,
-                colorbar=dict(title=vcol),
-                line=dict(width=0.25, color="rgba(30,30,30,0.55)"),
-            ),
-            text=[f"X={a:.3f}<br>Y={b:.3f}<br>{z_name}={c:.3f}<br>{vcol}={d:.4g}"
-                  for a, b, c, d in zip(xyz_3d[:, 0], xyz_3d[:, 1], xyz_3d[:, 2], values_3d_raw)],
-            hovertemplate="%{text}<extra></extra>",
-            name="Mẫu XYZ",
-        ))
-        fig_xyz.update_layout(
-            title=f"Phân bố mẫu 3D – {vcol}", height=620,
-            scene=dict(
-                xaxis_title=xcol, yaxis_title=ycol,
-                zaxis=dict(title=z_name, autorange="reversed" if reverse_depth else True),
-                aspectmode="data",
-            ), margin=dict(l=0, r=0, t=55, b=0),
-        )
-        st.plotly_chart(fig_xyz, width="stretch", config={"displaylogo": False})
-
-        st.divider()
-        st.markdown("#### Nội suy thể tích Ordinary Kriging 3D")
+        st.markdown("#### 1. Cấu hình & Chạy thuật toán Ordinary Kriging 3D")
         v3d_state = st.session_state.get("v3d")
         if not v3d_state:
-            st.warning("Chưa có kết quả Variogram 3D. Mở tab **Variogram (Iso/Dị hướng/3D) → Variogram 3D**, chọn mô hình và đảm bảo đã khớp được cả Range ngang lẫn Range đứng.")
+            st.warning(
+                "Chưa có kết quả Variogram 3D. Mở tab **Variogram (Iso/Dị hướng/3D) → Variogram 3D** "
+                "để khớp Range ngang (aₕ) và Range đứng (aᵥ) trước khi chạy Kriging 3D."
+            )
         else:
             p_h = v3d_state.get("p_h")
             p_v = v3d_state.get("p_v")
@@ -882,9 +866,6 @@ with tabs[8]:
                 and np.isfinite(p_h[2]) and np.isfinite(p_v[2])
                 and float(p_h[2]) > 0 and float(p_v[2]) > 0
             )
-            # Follow the same practical range-identifiability guard documented
-            # for the existing model workflow: range must lie within the
-            # experimental lag domain, allowing up to 1.5 x the final lag.
             h_range_valid = (
                 len(h_lags_3d) >= 3 and np.isfinite(h_lags_3d).all()
                 and base_ranges_valid and float(p_h[2]) >= float(np.min(h_lags_3d))
@@ -895,142 +876,344 @@ with tabs[8]:
                 and base_ranges_valid and float(p_v[2]) >= float(np.min(v_lags_3d))
                 and float(p_v[2]) <= 1.5 * float(np.max(v_lags_3d))
             )
-            ranges_valid = base_ranges_valid and h_range_valid and v_range_valid
-            if not ranges_valid:
-                st.warning("Range ngang/đứng chưa được nhận dạng đủ tin cậy trong miền lag thực nghiệm (cần ít nhất 3 lag hợp lệ và Range nằm từ lag đầu đến 1,5 lần lag cuối). Hãy điều chỉnh dung sai, lag tối đa hoặc số lag trong tab Variogram 3D; chưa chạy nội suy thể tích.")
+            if not (base_ranges_valid and h_range_valid and v_range_valid):
+                st.warning(
+                    "Range ngang/đứng chưa đạt điều kiện nhận dạng trong miền lag thực nghiệm "
+                    "(cần ≥ 3 lag hợp lệ và Range nằm từ lag đầu đến 1,5 lần lag cuối). "
+                    "Hãy điều chỉnh tham số trong tab Variogram 3D."
+                )
             else:
                 a_h = float(p_h[2])
                 a_v = float(p_v[2])
                 vertical_ratio = a_h / a_v
                 aniso_2d_state = st.session_state.get("aniso")
-                if aniso_2d_state and np.isfinite(aniso_2d_state.get("ratio", np.nan)) and aniso_2d_state["ratio"] > 0:
+                if aniso_2d_state and aniso_2d_state.get("applied", True) and np.isfinite(aniso_2d_state.get("ratio", np.nan)) and aniso_2d_state["ratio"] > 0:
                     az_3d = float(aniso_2d_state.get("azimuth", 0.0))
                     h_ratio_3d = float(aniso_2d_state.get("ratio", 1.0))
-                    aniso_note = f"Dị hướng ngang 2D: azimuth {az_3d:.0f}°, ratio {h_ratio_3d:.2f}"
+                    aniso_note = f"Dị hướng ngang 2D: Azimuth {az_3d:.0f}°, Ratio {h_ratio_3d:.2f}"
                 else:
                     az_3d, h_ratio_3d = 0.0, 1.0
-                    aniso_note = "Ngang đẳng hướng (chưa có cặp Range dị hướng 2D)"
+                    aniso_note = "Ngang đẳng hướng"
 
                 st.info(
-                    f"Mô hình {model_3d} | Range ngang aₕ = **{a_h:.3g}** | "
-                    f"Range đứng aᵥ = **{a_v:.3g}** | aₕ/aᵥ = **{vertical_ratio:.3g}**. "
-                    f"{aniso_note}."
+                    f"Mô hình **{model_3d}** | Range ngang **aₕ = {a_h:.3g}** | "
+                    f"Range đứng **aᵥ = {a_v:.3g}** | Tỉ số **aₕ/aᵥ = {vertical_ratio:.3g}** | {aniso_note}."
                 )
-                st.caption("Lưới 3D sử dụng mô hình cấu trúc khớp theo variogram ngang; tỷ số aₕ/aᵥ biến đổi trục đứng về metric dị hướng tương đương. Nếu có variogram dị hướng 2D, phương vị và tỷ số ngang cũng được áp dụng.")
 
-                g1, g2, g3, g4 = st.columns(4)
-                nx_3d = g1.slider("Số nút X", 8, 28, 16)
-                ny_3d = g2.slider("Số nút Y", 8, 28, 16)
-                nz_3d = g3.slider("Số lớp Z", 5, 20, 10)
-                neighbors_3d = g4.slider("Số mẫu lân cận", 4, min(40, len(data_3d)), min(16, len(data_3d)))
-                n_grid_3d = nx_3d * ny_3d * nz_3d
-                st.caption(f"Kích thước lưới: {nx_3d} × {ny_3d} × {nz_3d} = {n_grid_3d:,} nút nội suy.")
+                g1, g2, g3, g4, g5 = st.columns(5)
+                nx_3d = g1.slider("Số nút X", 10, 32, 18)
+                ny_3d = g2.slider("Số nút Y", 10, 32, 18)
+                nz_3d = g3.slider("Số lớp Z", 6, 24, 12)
+                neighbors_3d = g4.slider("Mẫu lân cận 3D", 4, min(40, len(data_3d)), min(16, len(data_3d)))
+                use_mask_3d = g5.checkbox("Ẩn voxel xa > 1.5×aₕ", value=False)
+                st.caption(f"Kích thước lưới 3D: {nx_3d} × {ny_3d} × {nz_3d} = {nx_3d * ny_3d * nz_3d:,} nút (chỉ dùng {len(data_3d):,} mẫu thực, không thêm giếng giả).")
 
-                if st.button("▶️ Dựng thể tích Kriging 3D", type="primary", key="run_kriging_3d"):
+                if st.button("▶️ Chạy Ordinary Kriging 3D & Kiểm định CV 3D", type="primary", key="run_kriging_3d"):
                     try:
-                        tr_3d_display = gc.Transformer(tname, values_3d_raw)
-                        with st.spinner("Đang tính Ordinary Kriging trên lưới XYZ…"):
+                        tr_3d_ok = gc.Transformer(tname, values_3d_raw)
+                        p_h_tuple = tuple(float(v) for v in p_h)
+                        with st.spinner("Đang nội suy Ordinary Kriging 3D & chạy LOO Cross-Validation 3D…"):
                             gx3, gy3, gz3, est_tr3, var_tr3 = run_kriging_3d(
-                                xyz_3d, tr_3d_display.y, model_3d,
-                                tuple(float(v) for v in p_h),
+                                xyz_3d, tr_3d_ok.y, model_3d, p_h_tuple,
                                 nx_3d, ny_3d, nz_3d, neighbors_3d,
                                 az_3d, h_ratio_3d, vertical_ratio,
+                                mask_dist=(1.5 * a_h if use_mask_3d else None),
                             )
-                            est_orig3 = tr_3d_display.inverse(
+                            est_orig3 = tr_3d_ok.inverse(
                                 est_tr3, var_tr3 if tname == "log" else None
+                            )
+                            pred_cv3, var_cv3, metrics_cv3 = run_cv_3d(
+                                xyz_3d, tr_3d_ok.y, model_3d, p_h_tuple,
+                                neighbors_3d, az_3d, h_ratio_3d, vertical_ratio,
                             )
                         st.session_state["krig3d"] = {
                             "gx": gx3, "gy": gy3, "gz": gz3,
                             "E": est_orig3, "V": var_tr3,
                             "model": model_3d, "a_h": a_h, "a_v": a_v,
                             "azimuth": az_3d, "h_ratio": h_ratio_3d,
-                            "v_ratio": vertical_ratio,
+                            "v_ratio": vertical_ratio, "neighbors": neighbors_3d,
+                            "cv3d": {"obs": tr_3d_ok.y, "pred": pred_cv3, "var": var_cv3, "metrics": metrics_cv3},
+                            "colorscale": "Viridis",
+                            "reverse_depth": depth_axis_default,
+                            "slice_idx": len(gz3) // 2,
                         }
-                        st.success("Đã hoàn thành nội suy thể tích Kriging 3D.")
+                        st.success("Đã hoàn thành nội suy thể tích Ordinary Kriging 3D và kiểm định LOO-CV 3D!")
                     except Exception as exc:
-                        st.error(f"Không thể dựng lưới Kriging 3D: {exc}")
+                        st.error(f"Không thể chạy Kriging 3D: {exc}")
 
-                if "krig3d" in st.session_state:
-                    k3 = st.session_state["krig3d"]
-                    gx3, gy3, gz3 = k3["gx"], k3["gy"], k3["gz"]
-                    est3 = np.asarray(k3["E"], dtype=float)
-                    std3 = np.sqrt(np.maximum(np.asarray(k3["V"], dtype=float), 0.0))
-                    XX3, YY3, ZZ3 = np.meshgrid(gx3, gy3, gz3, indexing="xy")
-                    valid3 = np.isfinite(est3)
-                    if not valid3.any():
-                        st.error("Lưới Kriging 3D không có giá trị hữu hạn để hiển thị.")
-                    else:
-                        lo3 = float(np.nanpercentile(est3, 10))
-                        hi3 = float(np.nanpercentile(est3, 95))
-                        if hi3 <= lo3:
-                            hi3 = float(np.nanmax(est3)) + 1e-9
-                        render_mode = st.radio(
-                            "Kiểu dựng thể tích", ["Volume 3D", "Isosurfaces"],
-                            horizontal=True, key="krig3d_render_mode",
-                        )
-                        fig_vol3 = go.Figure()
-                        common3 = dict(
-                            x=XX3.ravel(), y=YY3.ravel(), z=ZZ3.ravel(),
-                            value=est3.ravel(), isomin=lo3, isomax=hi3,
-                            colorscale="Viridis", colorbar=dict(title=vcol),
-                            caps=dict(x_show=False, y_show=False, z_show=False),
-                        )
-                        if render_mode == "Volume 3D":
-                            fig_vol3.add_trace(go.Volume(
-                                **common3, opacity=0.12, surface_count=18,
-                                name=f"Kriging 3D – {vcol}",
-                            ))
-                        else:
-                            fig_vol3.add_trace(go.Isosurface(
-                                **common3, opacity=0.55, surface_count=6,
-                                name=f"Isosurface – {vcol}",
-                            ))
-                        fig_vol3.add_trace(go.Scatter3d(
-                            x=xyz_3d[:, 0], y=xyz_3d[:, 1], z=xyz_3d[:, 2],
-                            mode="markers", name="Mẫu giếng",
-                            marker=dict(size=3, color="#222222", opacity=0.65),
-                            hovertemplate="X=%{x:.3f}<br>Y=%{y:.3f}<br>Z=%{z:.3f}<extra>Mẫu</extra>",
-                        ))
-                        fig_vol3.update_layout(
-                            title=f"Thể tích {render_mode} – Ordinary Kriging ({k3['model']})",
-                            height=720,
-                            scene=dict(
-                                xaxis_title=xcol, yaxis_title=ycol,
-                                zaxis=dict(title=z_name, autorange="reversed" if reverse_depth else True),
-                                aspectmode="data",
-                            ), margin=dict(l=0, r=0, t=60, b=0),
-                        )
-                        st.plotly_chart(fig_vol3, width="stretch", config={"displaylogo": False})
+        # Hiển thị kết quả mô phỏng 3D nếu đã chạy
+        if "krig3d" in st.session_state:
+            k3 = st.session_state["krig3d"]
+            gx3, gy3, gz3 = k3["gx"], k3["gy"], k3["gz"]
+            est3 = np.asarray(k3["E"], dtype=float)
+            std3 = np.sqrt(np.maximum(np.asarray(k3["V"], dtype=float), 0.0))
+            XX3, YY3, ZZ3 = np.meshgrid(gx3, gy3, gz3, indexing="xy")
 
-                        st.markdown("#### Lát cắt ngang theo Z")
-                        slice_idx = st.slider(
-                            f"Chọn lớp {z_name}", 0, len(gz3) - 1, len(gz3) // 2,
-                            key="krig3d_slice_idx",
-                        )
-                        fig_slice3 = go.Figure(go.Heatmap(
-                            x=gx3, y=gy3, z=est3[:, :, slice_idx],
-                            colorscale="Viridis", colorbar=dict(title=vcol),
-                        ))
-                        fig_slice3.add_scatter(
-                            x=xyz_3d[:, 0], y=xyz_3d[:, 1], mode="markers",
-                            marker=dict(size=5, color="white", line=dict(width=0.8, color="black")),
-                            name="Vị trí mẫu",
-                        )
-                        fig_slice3.update_layout(
-                            title=f"Lát cắt {z_name} = {gz3[slice_idx]:.4g}",
-                            height=440, xaxis_title=xcol, yaxis_title=ycol,
-                            yaxis=dict(scaleanchor="x"),
-                        )
-                        st.plotly_chart(fig_slice3, width="stretch")
+            # Bảng kiểm định thuật toán Ordinary Kriging 3D (LOO-CV 3D)
+            cv3d = k3.get("cv3d")
+            if cv3d:
+                st.markdown("#### 2. Kiểm tra thuật toán Ordinary Kriging 3D (LOO Cross-Validation)")
+                m3 = cv3d["metrics"]
+                c_m1, c_m2, c_m3, c_m4, c_m5 = st.columns(5)
+                c_m1.metric("3D CV RMSE", f"{m3['CV RMSE']:.4g}")
+                c_m2.metric("3D CV ME", f"{m3['CV ME']:.4g}")
+                c_m3.metric("3D MSDR", f"{m3['MSDR']:.3f}")
+                c_m4.metric("3D CV R²", f"{m3['CV R²']:.3f}")
+                c_m5.metric("Skill vs Pure Nugget", f"{m3['CV Skill vs Pure Nugget (%)']:+.1f}%")
 
-                        grid_df3 = pd.DataFrame({
-                            "X": XX3.ravel(), "Y": YY3.ravel(), z_name: ZZ3.ravel(),
-                            f"{vcol}_OK": est3.ravel(),
-                            "Kriging_Std_Transformed": std3.ravel(),
-                        }).dropna()
-                        st.download_button(
-                            "⬇️ Tải kết quả thể tích Kriging 3D (CSV)",
-                            data=grid_df3.to_csv(index=False).encode("utf-8-sig"),
-                            file_name=f"Kriging_3D_{vcol}.csv", mime="text/csv",
-                        )
+            st.divider()
+            st.markdown("#### 3. Trực quan hóa Thể tích 3D (Isosurface nhiều lớp & Volume bán trong suốt)")
 
+            # Bảng điều khiển hiển thị 3D: kiểu dựng, thang màu, ánh sáng, camera, tỉ lệ Z
+            ctl1, ctl2, ctl3, ctl4 = st.columns(4)
+            render_mode = ctl1.selectbox(
+                "Kiểu dựng 3D",
+                ["Isosurface nhiều lớp", "Volume bán trong suốt", "Kết hợp Volume + Isosurface"],
+                index=0, key="k3d_render_mode",
+            )
+            colorscale_3d = ctl2.selectbox("Thang màu", COLORSCALES_3D, index=0, key="k3d_cmap")
+            lighting_name = ctl3.selectbox("Ánh sáng 3D", list(LIGHTING_PRESETS.keys()), index=0, key="k3d_light")
+            camera_name = ctl4.selectbox("Góc camera", list(CAMERA_PRESETS.keys()), index=0, key="k3d_cam")
+
+            opt1, opt2, opt3, opt4, opt5 = st.columns(5)
+            n_iso = opt1.slider("Số lớp Isosurface / Mặt", 3, 18, 7 if "Isosurface" in render_mode else 14, key="k3d_niso")
+            vol_opacity = opt2.slider("Độ mờ (Opacity)", 0.05, 0.90, 0.45 if render_mode == "Isosurface nhiều lớp" else 0.16, 0.05, key="k3d_opac")
+            z_exag = opt3.slider("Tỉ lệ hiển thị trục Z", 0.2, 2.0, 0.65, 0.05, key="k3d_zscale")
+            reverse_depth = opt4.checkbox("Đảo trục Z (độ sâu)", value=depth_axis_default, key="k3d_revz")
+            show_slice_in_3d = opt5.checkbox("Hiện mặt cắt Z trong 3D", value=True, key="k3d_show_slice")
+
+            finite_vals = est3[np.isfinite(est3)]
+            p_lo, p_hi = st.slider(
+                f"Ngưỡng hiển thị giá trị {vcol} (theo phân vị %)",
+                0, 100, (10, 95), key="k3d_pct_range",
+            )
+            lo3 = float(np.nanpercentile(finite_vals, p_lo))
+            hi3 = float(np.nanpercentile(finite_vals, p_hi))
+            if hi3 <= lo3:
+                hi3 = lo3 + 1e-9
+
+            slice_idx = st.slider(
+                f"Chọn lớp lát cắt ngang {z_name} (Z = {gz3[len(gz3)//2]:.4g} mặc định)",
+                0, len(gz3) - 1, len(gz3) // 2, key="k3d_slice_idx",
+            )
+
+            # Cập nhật lại session_state để báo cáo Word lấy đúng cấu hình người dùng đang xem
+            k3["colorscale"] = colorscale_3d
+            k3["isomin"] = lo3
+            k3["isomax"] = hi3
+            k3["reverse_depth"] = reverse_depth
+            k3["slice_idx"] = slice_idx
+
+            lighting_cfg = LIGHTING_PRESETS[lighting_name]
+            light_pos = dict(x=100, y=200, z=300)
+            fig_3d = go.Figure()
+
+            common_kw = dict(
+                x=XX3.ravel(), y=YY3.ravel(), z=ZZ3.ravel(), value=est3.ravel(),
+                isomin=lo3, isomax=hi3, colorscale=colorscale_3d,
+                colorbar=dict(title=vcol, thickness=18, len=0.78),
+                caps=dict(x_show=False, y_show=False, z_show=False),
+                lighting=lighting_cfg, lightposition=light_pos,
+            )
+
+            if render_mode == "Isosurface nhiều lớp":
+                fig_3d.add_trace(go.Isosurface(
+                    **common_kw, opacity=vol_opacity, surface_count=n_iso,
+                    name=f"Isosurface – {vcol}",
+                ))
+            elif render_mode == "Volume bán trong suốt":
+                fig_3d.add_trace(go.Volume(
+                    **common_kw, opacity=vol_opacity, surface_count=n_iso,
+                    name=f"Volume – {vcol}",
+                ))
+            else:
+                fig_3d.add_trace(go.Volume(
+                    **common_kw, opacity=min(vol_opacity, 0.14), surface_count=max(n_iso, 12),
+                    showscale=False, name=f"Volume – {vcol}",
+                ))
+                fig_3d.add_trace(go.Isosurface(
+                    **common_kw, opacity=max(vol_opacity, 0.45), surface_count=min(n_iso, 6),
+                    name=f"Isosurface – {vcol}",
+                ))
+
+            # Tùy chọn hiển thị mặt phẳng lát cắt ngang XY tại Z đang chọn ngay trong không gian 3D
+            if show_slice_in_3d:
+                XX_sl, YY_sl = np.meshgrid(gx3, gy3, indexing="xy")
+                ZZ_sl = np.full_like(XX_sl, gz3[slice_idx])
+                fig_3d.add_trace(go.Surface(
+                    x=XX_sl, y=YY_sl, z=ZZ_sl,
+                    surfacecolor=est3[:, :, slice_idx],
+                    colorscale=colorscale_3d, cmin=lo3, cmax=hi3,
+                    opacity=0.88, showscale=False,
+                    name=f"Lát cắt {z_name}={gz3[slice_idx]:.4g}",
+                ))
+
+            # Điểm mẫu đo thực (không thêm giếng giả)
+            fig_3d.add_trace(go.Scatter3d(
+                x=xyz_3d[:, 0], y=xyz_3d[:, 1], z=xyz_3d[:, 2],
+                mode="markers", name=f"Mẫu đo thực (N={len(xyz_3d)})",
+                marker=dict(size=3.8, color="#111111", opacity=0.85,
+                            line=dict(width=0.5, color="white")),
+                text=[f"X={a:.2f}<br>Y={b:.2f}<br>{z_name}={c:.2f}<br>{vcol}={d:.4g}"
+                      for a, b, c, d in zip(xyz_3d[:, 0], xyz_3d[:, 1], xyz_3d[:, 2], values_3d_raw)],
+                hovertemplate="%{text}<extra>Mẫu thực</extra>",
+            ))
+
+            # Tính tỉ lệ khung hộp 3D cân đối để vỉa dầu khí không bị dẹt
+            dx_span = max(float(np.ptp(gx3)), 1e-9)
+            dy_span = max(float(np.ptp(gy3)), 1e-9)
+            max_xy = max(dx_span, dy_span)
+            fig_3d.update_layout(
+                title=f"Mô phỏng 3D ({render_mode}) – {vcol} | Mô hình {k3['model']}",
+                height=740,
+                uirevision="krig3d_scene",
+                scene=dict(
+                    xaxis=dict(title=xcol, backgroundcolor="rgb(245,247,250)", gridcolor="rgb(215,222,230)"),
+                    yaxis=dict(title=ycol, backgroundcolor="rgb(245,247,250)", gridcolor="rgb(215,222,230)"),
+                    zaxis=dict(title=z_name, autorange="reversed" if reverse_depth else True,
+                               backgroundcolor="rgb(240,244,248)", gridcolor="rgb(215,222,230)"),
+                    aspectmode="manual",
+                    aspectratio=dict(x=dx_span / max_xy, y=dy_span / max_xy, z=z_exag),
+                    camera=CAMERA_PRESETS[camera_name],
+                    dragmode="orbit",
+                ),
+                margin=dict(l=0, r=0, t=55, b=0),
+                legend=dict(yanchor="top", y=0.98, xanchor="left", x=0.01, bgcolor="rgba(255,255,255,0.75)"),
+            )
+            st.plotly_chart(
+                fig_3d, width="stretch",
+                config={"displaylogo": False, "scrollZoom": True, "toImageButtonOptions": {"format": "png", "scale": 2}},
+            )
+
+            st.markdown(f"#### 4. Mặt cắt ngang XY theo {z_name} = {gz3[slice_idx]:.4g} (có đường đồng mức)")
+            sl_c1, sl_c2 = st.columns([1, 1])
+            n_contours = sl_c1.slider("Số mức đường đồng mức", 4, 20, 10, key="k3d_ncontours")
+            show_contour_labels = sl_c2.checkbox("Hiện nhãn số trên đường đồng mức", value=True, key="k3d_clabels")
+
+            dz_step = float(abs(gz3[1] - gz3[0])) if len(gz3) > 1 else 1.0
+            near_mask = np.abs(xyz_3d[:, 2] - gz3[slice_idx]) <= 0.75 * dz_step
+
+            col_sl1, col_sl2 = st.columns(2)
+            fig_sl = go.Figure(go.Heatmap(
+                x=gx3, y=gy3, z=est3[:, :, slice_idx],
+                colorscale=colorscale_3d, zmin=lo3, zmax=hi3,
+                colorbar=dict(title=vcol),
+            ))
+            fig_sl.add_trace(go.Contour(
+                x=gx3, y=gy3, z=est3[:, :, slice_idx],
+                ncontours=n_contours,
+                contours=dict(coloring="none", showlabels=show_contour_labels,
+                              labelfont=dict(size=10, color="white")),
+                line=dict(color="white", width=0.9),
+                showscale=False, hoverinfo="skip", name="Đường đồng mức",
+            ))
+            fig_sl.add_scatter(
+                x=xyz_3d[:, 0], y=xyz_3d[:, 1], mode="markers",
+                marker=dict(size=5, color="rgba(235,235,235,0.7)", line=dict(width=0.7, color="#333333")),
+                name="Hình chiếu mẫu thực",
+            )
+            if np.any(near_mask):
+                fig_sl.add_scatter(
+                    x=xyz_3d[near_mask, 0], y=xyz_3d[near_mask, 1], mode="markers",
+                    marker=dict(size=8, color="#FFD700", line=dict(width=1.1, color="#111111")),
+                    name="Mẫu thực sát lát cắt Z",
+                )
+            fig_sl.update_layout(
+                title=f"Lát cắt XY tại {z_name} = {gz3[slice_idx]:.4g} (có đường đồng mức)",
+                height=460, xaxis_title=xcol, yaxis_title=ycol, yaxis=dict(scaleanchor="x"),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            col_sl1.plotly_chart(fig_sl, width="stretch")
+
+            fig_sl_std = go.Figure(go.Heatmap(
+                x=gx3, y=gy3, z=std3[:, :, slice_idx],
+                colorscale="YlOrRd", colorbar=dict(title="Kriging Std"),
+            ))
+            fig_sl_std.add_trace(go.Contour(
+                x=gx3, y=gy3, z=std3[:, :, slice_idx],
+                ncontours=8, contours=dict(coloring="none", showlabels=True, labelfont=dict(size=9, color="#222")),
+                line=dict(color="#222222", width=0.7), showscale=False, hoverinfo="skip",
+            ))
+            fig_sl_std.add_scatter(
+                x=xyz_3d[:, 0], y=xyz_3d[:, 1], mode="markers",
+                marker=dict(size=5, color="white", line=dict(width=0.8, color="black")),
+                showlegend=False,
+            )
+            fig_sl_std.update_layout(
+                title=f"Độ lệch chuẩn Kriging 3D tại {z_name} = {gz3[slice_idx]:.4g}",
+                height=460, xaxis_title=xcol, yaxis_title=ycol, yaxis=dict(scaleanchor="x"),
+            )
+            col_sl2.plotly_chart(fig_sl_std, width="stretch")
+
+            grid_df3 = pd.DataFrame({
+                "X": XX3.ravel(), "Y": YY3.ravel(), z_name: ZZ3.ravel(),
+                f"{vcol}_OK3D": est3.ravel(),
+                "Kriging3D_Std_Transformed": std3.ravel(),
+            }).dropna()
+            st.download_button(
+                "⬇️ Tải lưới thể tích Ordinary Kriging 3D (CSV)",
+                data=grid_df3.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"Kriging_3D_{vcol}.csv", mime="text/csv",
+            )
+
+# TAB 9: XUẤT BÁO CÁO SONG NGỮ ĐẦY ĐỦ TẤT CẢ CÁC TAB
+with tabs[8]:
+    st.subheader("Xuất Báo cáo Word Kỹ thuật Đầy đủ (.docx) – Tiếng Việt & Tiếng Anh")
+    st.caption("Báo cáo lấy đúng kết quả đã chạy trong từng tab, kèm bảng thông số, biểu đồ, hình thể tích 3D & lát cắt Z; không tạo nội dung giả cho tab chưa chạy.")
+
+    # Bảng trạng thái thực thi trước khi xuất
+    status_preview = pd.DataFrame([
+        {"Nội dung / Tab": "Dữ liệu đầu vào & QC", "Trạng thái": "✅ Đã chạy"},
+        {"Nội dung / Tab": "Declustering", "Trạng thái": "✅ Đã chạy" if declust is not None else "⬜ Chưa chạy"},
+        {"Nội dung / Tab": "Thống kê & Chuẩn hóa", "Trạng thái": "✅ Đã chạy"},
+        {"Nội dung / Tab": "Variogram 2D đẳng hướng", "Trạng thái": "✅ Đã chạy"},
+        {"Nội dung / Tab": "Variogram 2D dị hướng", "Trạng thái": "✅ Đã chạy" if st.session_state.get("aniso") else "⬜ Chưa chạy"},
+        {"Nội dung / Tab": "Variogram 3D", "Trạng thái": "✅ Đã chạy" if st.session_state.get("v3d") else "⬜ Chưa chạy"},
+        {"Nội dung / Tab": "Khớp mô hình & Cross-validation", "Trạng thái": "✅ Đã chạy"},
+        {"Nội dung / Tab": "Ordinary Kriging (2D)", "Trạng thái": "✅ Đã chạy" if st.session_state.get("krig") else "⬜ Chưa chạy"},
+        {"Nội dung / Tab": "KED & Co-Kriging", "Trạng thái": "✅ Đã chạy" if st.session_state.get("sec_krig") else "⬜ Chưa chạy"},
+        {"Nội dung / Tab": "SGS & P10/P50/P90", "Trạng thái": "✅ Đã chạy" if st.session_state.get("sgs") else "⬜ Chưa chạy"},
+        {"Nội dung / Tab": "Mô phỏng Kriging 3D + Hình thể tích 3D & Lát cắt Z", "Trạng thái": "✅ Đã chạy" if st.session_state.get("krig3d") else "⬜ Chưa chạy"},
+    ])
+    st.dataframe(status_preview, hide_index=True, width="content")
+
+    xyz_ctx = data_3d[["X", "Y", "Z"]].to_numpy(dtype=float) if (zcol is not None and "Z" in data_3d.columns) else None
+    ctx = {
+        "analysis_mode": "2D/3D",
+        "project_name": project_name, "vcol": vcol, "info": info,
+        "xy": xy, "xyz": xyz_ctx, "z_name": str(zcol) if zcol else "Z",
+        "coordinate_names": [xcol, ycol, str(zcol) if zcol else "Z"],
+        "z_raw": z_raw, "z_tr": z, "tname": TRANSFORM_LABEL[tname],
+        "nm_raw": nm, "nm_tr": nm2, "auto_tab": auto_tab,
+        "declust": declust, "lags": lags, "gam": gam, "counts": counts,
+        "fit_tab": fit_tab, "fit_params": fit_params, "fit_cv": fit_cv,
+        "best_model": best, "selected_model": model, "max_dist": max_dist,
+        "aniso": st.session_state.get("aniso"), "v3d": st.session_state.get("v3d"),
+        "krig": st.session_state.get("krig"), "sec_krig": st.session_state.get("sec_krig"),
+        "sgs": st.session_state.get("sgs"), "vol": st.session_state.get("vol"),
+        "vol_params": st.session_state.get("vol_params"),
+        "krig3d": st.session_state.get("krig3d"),
+    }
+
+    if st.button("⚙️ Tạo đồng thời 2 bản Báo cáo Word (Tiếng Việt + Tiếng Anh)", type="primary"):
+        with st.spinner("Đang vẽ biểu đồ 260 DPI, hình thể tích 3D & biên soạn 2 file .docx…"):
+            st.session_state["docx_vi"] = rg.build_report_docx(ctx, lang="vi")
+            st.session_state["docx_en"] = rg.build_report_docx(ctx, lang="en")
+            st.session_state["docx_vi_name"] = rg.build_report_filename(ctx, lang="vi")
+            st.session_state["docx_en_name"] = rg.build_report_filename(ctx, lang="en")
+        st.success("Đã tạo xong đồng thời cả 2 phiên bản Báo cáo Tiếng Việt và Tiếng Anh!")
+
+    if "docx_vi" in st.session_state and "docx_en" in st.session_state:
+        b1, b2 = st.columns(2)
+        b1.download_button(
+            "⬇️ Tải Báo cáo Tiếng Việt (.docx)",
+            data=st.session_state["docx_vi"],
+            file_name=st.session_state.get("docx_vi_name", f"BaoCao_DiaThongKe_{vcol}_VI.docx"),
+            mime=rg.DOCX_MIME, width="stretch",
+        )
+        b2.download_button(
+            "⬇️ Download English Report (.docx)",
+            data=st.session_state["docx_en"],
+            file_name=st.session_state.get("docx_en_name", f"Geostatistical_Report_{vcol}_EN.docx"),
+            mime=rg.DOCX_MIME, width="stretch",
+        )
