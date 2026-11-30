@@ -777,6 +777,109 @@ def ordinary_kriging(xy, z, targets, model, params, neighbors=None,
     return est, np.maximum(var, 0.0)
 
 
+def transform_anisotropy_coords_3d(xyz, azimuth_deg=0.0,
+                                  horizontal_aniso_ratio=1.0,
+                                  vertical_aniso_ratio=1.0):
+    """Transform XYZ coordinates to an equivalent-isotropic 3D metric.
+
+    The major horizontal direction is defined by ``azimuth_deg``. The minor
+    horizontal and vertical axes are scaled by their practical-range ratios
+    relative to the major horizontal range.
+    """
+    xyz = np.asarray(xyz, dtype=float)
+    if xyz.ndim != 2 or xyz.shape[1] != 3:
+        raise ValueError("xyz phải là mảng có dạng (N, 3).")
+    if not np.isfinite(xyz).all():
+        raise ValueError("xyz chứa NaN hoặc giá trị vô hạn.")
+    h_ratio = float(horizontal_aniso_ratio)
+    v_ratio = float(vertical_aniso_ratio)
+    if not np.isfinite(h_ratio) or h_ratio <= 0:
+        raise ValueError("horizontal_aniso_ratio phải là số dương hữu hạn.")
+    if not np.isfinite(v_ratio) or v_ratio <= 0:
+        raise ValueError("vertical_aniso_ratio phải là số dương hữu hạn.")
+
+    theta = np.radians(float(azimuth_deg))
+    x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    major = x * np.sin(theta) + y * np.cos(theta)
+    minor = x * np.cos(theta) - y * np.sin(theta)
+    return np.column_stack((major, minor * h_ratio, z * v_ratio))
+
+
+def ordinary_kriging_3d(xyz, values, targets, model, params, neighbors=20,
+                        azimuth_deg=0.0, horizontal_aniso_ratio=1.0,
+                        vertical_aniso_ratio=1.0, chunk=512):
+    """Ordinary Kriging on XYZ coordinates with geometric 3D anisotropy.
+
+    ``params`` follows the existing convention (nugget, partial sill, range)
+    and is normally taken from the horizontal 3D variogram fit. The vertical
+    anisotropy ratio is computed as horizontal_range / vertical_range.
+    A local-neighborhood solver is used by default to keep 3D grids practical.
+    """
+    xyz = np.asarray(xyz, dtype=float)
+    values = np.asarray(values, dtype=float).reshape(-1)
+    targets = np.asarray(targets, dtype=float)
+    if xyz.ndim != 2 or xyz.shape[1] != 3:
+        raise ValueError("xyz phải có dạng (N, 3).")
+    if targets.ndim != 2 or targets.shape[1] != 3:
+        raise ValueError("targets phải có dạng (M, 3).")
+    if len(xyz) != len(values):
+        raise ValueError("Số tọa độ XYZ phải bằng số giá trị mẫu.")
+    if len(xyz) < 4:
+        raise ValueError("Kriging 3D cần tối thiểu 4 điểm mẫu XYZ.")
+    if len(targets) == 0:
+        return np.array([], dtype=float), np.array([], dtype=float)
+    if not np.isfinite(xyz).all() or not np.isfinite(targets).all() or not np.isfinite(values).all():
+        raise ValueError("Dữ liệu XYZ, giá trị mẫu và điểm đích phải hữu hạn.")
+    if model == "Pure Nugget":
+        # Independent samples contain no spatial continuity to support a map.
+        # Return the global mean and the nugget variance without claiming a
+        # spatially structured estimate.
+        return (np.full(len(targets), float(np.mean(values))),
+                np.full(len(targets), max(float(params[0]), 0.0)))
+    if not np.isfinite(float(params[2])) or float(params[2]) <= 0:
+        raise ValueError("Range của mô hình 3D phải là số dương hữu hạn.")
+
+    xyz_t = transform_anisotropy_coords_3d(
+        xyz, azimuth_deg, horizontal_aniso_ratio, vertical_aniso_ratio
+    )
+    targets_t = transform_anisotropy_coords_3d(
+        targets, azimuth_deg, horizontal_aniso_ratio, vertical_aniso_ratio
+    )
+    n, m = len(values), len(targets_t)
+    estimate = np.empty(m, dtype=float)
+    variance = np.empty(m, dtype=float)
+    gamma = lambda h: gamma_model(model, params, h)
+
+    if neighbors is None or int(neighbors) >= n:
+        A = np.ones((n + 1, n + 1), dtype=float)
+        A[:n, :n] = gamma(cdist(xyz_t, xyz_t))
+        A[n, n] = 0.0
+        block = max(1, int(chunk))
+        for start in range(0, m, block):
+            stop = min(start + block, m)
+            g_target = gamma(cdist(xyz_t, targets_t[start:stop]))
+            solution = _solve(A, np.vstack((g_target, np.ones(stop - start))))
+            weights = solution[:n]
+            estimate[start:stop] = weights.T @ values
+            variance[start:stop] = np.sum(weights * g_target, axis=0) + solution[n]
+    else:
+        k = max(4, min(int(neighbors), n))
+        tree = cKDTree(xyz_t)
+        _, indices = tree.query(targets_t, k=k)
+        indices = np.asarray(indices).reshape(m, k)
+        for q, idx in enumerate(indices):
+            points = xyz_t[idx]
+            A = np.ones((k + 1, k + 1), dtype=float)
+            A[:k, :k] = gamma(cdist(points, points))
+            A[k, k] = 0.0
+            g_target = gamma(np.linalg.norm(points - targets_t[q], axis=1))
+            solution = _solve(A, np.append(g_target, 1.0))
+            estimate[q] = solution[:k] @ values[idx]
+            variance[q] = solution[:k] @ g_target + solution[k]
+
+    return estimate, np.maximum(variance, 0.0)
+
+
 def cross_validation(xy, z, model, params, neighbors=None, azimuth_deg=0.0, aniso_ratio=1.0):
     xy_t = transform_anisotropy_coords(xy, azimuth_deg, aniso_ratio)
     z = np.asarray(z, float)

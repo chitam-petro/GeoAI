@@ -44,6 +44,25 @@ def run_kriging(xy, z, model, params, nx, ny, pad, neighbors, mask_dist, az, ani
     return gx, gy, est.reshape(ny, nx), var.reshape(ny, nx)
 
 
+@st.cache_data(show_spinner=False, max_entries=4)
+def run_kriging_3d(xyz, values, model, params, nx, ny, nz, neighbors, az, h_ratio, v_ratio):
+    """Tạo lưới XYZ và nội suy Ordinary Kriging 3D có dị hướng hình học."""
+    xyz = np.asarray(xyz, dtype=float)
+    values = np.asarray(values, dtype=float)
+    gx = np.linspace(float(xyz[:, 0].min()), float(xyz[:, 0].max()), int(nx))
+    gy = np.linspace(float(xyz[:, 1].min()), float(xyz[:, 1].max()), int(ny))
+    gz = np.linspace(float(xyz[:, 2].min()), float(xyz[:, 2].max()), int(nz))
+    XX, YY, ZZ = np.meshgrid(gx, gy, gz, indexing="xy")
+    targets = np.column_stack((XX.ravel(), YY.ravel(), ZZ.ravel()))
+    estimate, variance = gc.ordinary_kriging_3d(
+        xyz, values, targets, model, params, neighbors=int(neighbors),
+        azimuth_deg=float(az), horizontal_aniso_ratio=float(h_ratio),
+        vertical_aniso_ratio=float(v_ratio),
+    )
+    shape = (len(gy), len(gx), len(gz))
+    return gx, gy, gz, estimate.reshape(shape), variance.reshape(shape)
+
+
 # ---------------------------------------------------------------- SIDEBAR: NẠP DỮ LIỆU
 with st.sidebar:
     st.header("1. Dữ liệu đầu vào")
@@ -336,9 +355,20 @@ if info["n"] < 15:
 xy = data_2d[["X", "Y"]].values
 z_raw = data_2d["V"].values
 
-data_sig = (xcol, ycol, vcol, zcol, scol, null_val, len(xy), float(z_raw.sum()))
+xyzv_signature = None
+if "Z" in data_3d.columns:
+    xyzv = data_3d[["X", "Y", "Z", "V"]].to_numpy(dtype=float)
+    xyzv_signature = (
+        len(data_3d),
+        *np.round(np.sum(xyzv, axis=0), 8).tolist(),
+        *np.round(np.sum(xyzv ** 2, axis=0), 8).tolist(),
+    )
+data_sig = (
+    xcol, ycol, vcol, zcol, scol, null_val, len(xy),
+    float(z_raw.sum()), float(np.square(xy).sum()), xyzv_signature,
+)
 if st.session_state.get("data_sig") != data_sig:
-    for k in ("krig", "sec_krig", "sgs", "vol", "aniso", "v3d"):
+    for k in ("krig", "sec_krig", "sgs", "vol", "aniso", "v3d", "krig3d"):
         st.session_state.pop(k, None)
     st.session_state["data_sig"] = data_sig
 
@@ -351,6 +381,7 @@ tabs = st.tabs([
     "🛰️ KED & Co-Kriging",
     "🎲 SGS & Trữ lượng P10/P50/P90",
     "📑 Xuất Báo cáo (VI / EN)",
+    "🌐 Mô hình 3D vỉa",
 ])
 
 # TAB 1: DỮ LIỆU & DECLUSTERING
@@ -519,14 +550,21 @@ with tabs[2]:
             z_3d = tr_3d.y
             z_span = float(np.ptp(xyz_3d[:, 2])) or 10.0
 
-            vc1, vc2, vc3, vc4 = st.columns(4)
+            vc1, vc2, vc3, vc4, vc5 = st.columns(5)
             dz_tol = vc1.number_input("Dung sai đứng cho phương ngang (|Δz|)", value=float(round(z_span * 0.25, 2)), min_value=0.01)
             dxy_tol = vc2.number_input("Dung sai ngang cho phương đứng (h_xy)", value=float(round(diag * 0.25, 1)), min_value=0.1)
             n_lags_v = vc3.slider("Số lag đứng", 4, 25, 10)
-            mod_3d = vc4.selectbox("Mô hình khớp 3D", list(gc.STRUCTURAL_MODELS), index=0)
+            max_dist_v = vc4.number_input(
+                "Lag max đứng", value=float(max(round(z_span * 0.9, 2), 1.0)),
+                min_value=0.01, format="%.3f",
+            )
+            mod_3d = vc5.selectbox("Mô hình khớp 3D", list(gc.STRUCTURAL_MODELS), index=0)
 
-            res3d = gc.variogram_3d(xyz_3d, z_3d, n_lags_h=n_lags, max_dist_h=max_dist,
-                                    dz_tol=dz_tol, n_lags_v=n_lags_v, dxy_tol=dxy_tol, min_pairs=3)
+            res3d = gc.variogram_3d(
+                xyz_3d, z_3d, n_lags_h=n_lags, max_dist_h=max_dist,
+                dz_tol=dz_tol, n_lags_v=n_lags_v, max_dist_v=max_dist_v,
+                dxy_tol=dxy_tol, min_pairs=3,
+            )
             hl, hg, hc = res3d["horiz"]
             vl, vg, vc = res3d["vert"]
             p_h = gc.fit_model(mod_3d, hl, hg, hc, res3d["max_dist_h"]) if len(hl) >= 3 else None
@@ -778,3 +816,221 @@ with tabs[7]:
             file_name=f"Geostatistical_Report_{vcol}_EN.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch",
         )
+
+# TAB 9: TRỰC QUAN HÓA KHÔNG GIAN 3D & KRIGING 3D
+with tabs[8]:
+    st.subheader("Mô hình không gian vỉa 3D – XYZ, Kriging và lát cắt")
+    if zcol is None or "Z" not in data_3d.columns:
+        st.info("Để dựng mô hình 3D thực, hãy chọn cột **Z / Depth / TVD** trong phần dữ liệu đầu vào ở thanh bên trái. Dữ liệu chỉ có X–Y sẽ không đủ thông tin để dựng thể tích XYZ.")
+    elif len(data_3d) < 4:
+        st.warning(f"Chỉ có {len(data_3d)} vị trí XYZ hợp lệ. Cần tối thiểu 4 vị trí 3D để nội suy không gian.")
+    else:
+        xyz_3d = data_3d[["X", "Y", "Z"]].to_numpy(dtype=float)
+        values_3d_raw = data_3d["V"].to_numpy(dtype=float)
+        z_name = str(zcol)
+        z_name_norm = z_name.lower()
+        depth_axis_default = any(token in z_name_norm for token in ("depth", "dept", "tvd", "tvdss", "md"))
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Số mẫu XYZ", f"{len(data_3d):,}")
+        m2.metric("X range", f"{np.ptp(xyz_3d[:, 0]):.3g}")
+        m3.metric("Y range", f"{np.ptp(xyz_3d[:, 1]):.3g}")
+        m4.metric("Z range", f"{np.ptp(xyz_3d[:, 2]):.3g}")
+
+        c_view, c_depth = st.columns([1, 1])
+        reverse_depth = c_depth.checkbox("Đảo trục Z (độ sâu tăng xuống)", value=depth_axis_default)
+        point_size = c_view.slider("Kích thước điểm mẫu 3D", 2, 10, 5)
+        fig_xyz = go.Figure()
+        fig_xyz.add_trace(go.Scatter3d(
+            x=xyz_3d[:, 0], y=xyz_3d[:, 1], z=xyz_3d[:, 2],
+            mode="markers",
+            marker=dict(
+                size=point_size, color=values_3d_raw, colorscale="Viridis",
+                opacity=0.9, showscale=True,
+                colorbar=dict(title=vcol),
+                line=dict(width=0.25, color="rgba(30,30,30,0.55)"),
+            ),
+            text=[f"X={a:.3f}<br>Y={b:.3f}<br>{z_name}={c:.3f}<br>{vcol}={d:.4g}"
+                  for a, b, c, d in zip(xyz_3d[:, 0], xyz_3d[:, 1], xyz_3d[:, 2], values_3d_raw)],
+            hovertemplate="%{text}<extra></extra>",
+            name="Mẫu XYZ",
+        ))
+        fig_xyz.update_layout(
+            title=f"Phân bố mẫu 3D – {vcol}", height=620,
+            scene=dict(
+                xaxis_title=xcol, yaxis_title=ycol,
+                zaxis=dict(title=z_name, autorange="reversed" if reverse_depth else True),
+                aspectmode="data",
+            ), margin=dict(l=0, r=0, t=55, b=0),
+        )
+        st.plotly_chart(fig_xyz, width="stretch", config={"displaylogo": False})
+
+        st.divider()
+        st.markdown("#### Nội suy thể tích Ordinary Kriging 3D")
+        v3d_state = st.session_state.get("v3d")
+        if not v3d_state:
+            st.warning("Chưa có kết quả Variogram 3D. Mở tab **Variogram (Iso/Dị hướng/3D) → Variogram 3D**, chọn mô hình và đảm bảo đã khớp được cả Range ngang lẫn Range đứng.")
+        else:
+            p_h = v3d_state.get("p_h")
+            p_v = v3d_state.get("p_v")
+            model_3d = v3d_state.get("model", "Spherical")
+            h_lags_3d = np.asarray(v3d_state.get("horiz", ([], [], []))[0], dtype=float)
+            v_lags_3d = np.asarray(v3d_state.get("vert", ([], [], []))[0], dtype=float)
+            base_ranges_valid = (
+                p_h is not None and p_v is not None
+                and len(p_h) >= 3 and len(p_v) >= 3
+                and np.isfinite(p_h[2]) and np.isfinite(p_v[2])
+                and float(p_h[2]) > 0 and float(p_v[2]) > 0
+            )
+            # Follow the same practical range-identifiability guard documented
+            # for the existing model workflow: range must lie within the
+            # experimental lag domain, allowing up to 1.5 x the final lag.
+            h_range_valid = (
+                len(h_lags_3d) >= 3 and np.isfinite(h_lags_3d).all()
+                and base_ranges_valid and float(p_h[2]) >= float(np.min(h_lags_3d))
+                and float(p_h[2]) <= 1.5 * float(np.max(h_lags_3d))
+            )
+            v_range_valid = (
+                len(v_lags_3d) >= 3 and np.isfinite(v_lags_3d).all()
+                and base_ranges_valid and float(p_v[2]) >= float(np.min(v_lags_3d))
+                and float(p_v[2]) <= 1.5 * float(np.max(v_lags_3d))
+            )
+            ranges_valid = base_ranges_valid and h_range_valid and v_range_valid
+            if not ranges_valid:
+                st.warning("Range ngang/đứng chưa được nhận dạng đủ tin cậy trong miền lag thực nghiệm (cần ít nhất 3 lag hợp lệ và Range nằm từ lag đầu đến 1,5 lần lag cuối). Hãy điều chỉnh dung sai, lag tối đa hoặc số lag trong tab Variogram 3D; chưa chạy nội suy thể tích.")
+            else:
+                a_h = float(p_h[2])
+                a_v = float(p_v[2])
+                vertical_ratio = a_h / a_v
+                aniso_2d_state = st.session_state.get("aniso")
+                if aniso_2d_state and np.isfinite(aniso_2d_state.get("ratio", np.nan)) and aniso_2d_state["ratio"] > 0:
+                    az_3d = float(aniso_2d_state.get("azimuth", 0.0))
+                    h_ratio_3d = float(aniso_2d_state.get("ratio", 1.0))
+                    aniso_note = f"Dị hướng ngang 2D: azimuth {az_3d:.0f}°, ratio {h_ratio_3d:.2f}"
+                else:
+                    az_3d, h_ratio_3d = 0.0, 1.0
+                    aniso_note = "Ngang đẳng hướng (chưa có cặp Range dị hướng 2D)"
+
+                st.info(
+                    f"Mô hình {model_3d} | Range ngang aₕ = **{a_h:.3g}** | "
+                    f"Range đứng aᵥ = **{a_v:.3g}** | aₕ/aᵥ = **{vertical_ratio:.3g}**. "
+                    f"{aniso_note}."
+                )
+                st.caption("Lưới 3D sử dụng mô hình cấu trúc khớp theo variogram ngang; tỷ số aₕ/aᵥ biến đổi trục đứng về metric dị hướng tương đương. Nếu có variogram dị hướng 2D, phương vị và tỷ số ngang cũng được áp dụng.")
+
+                g1, g2, g3, g4 = st.columns(4)
+                nx_3d = g1.slider("Số nút X", 8, 28, 16)
+                ny_3d = g2.slider("Số nút Y", 8, 28, 16)
+                nz_3d = g3.slider("Số lớp Z", 5, 20, 10)
+                neighbors_3d = g4.slider("Số mẫu lân cận", 4, min(40, len(data_3d)), min(16, len(data_3d)))
+                n_grid_3d = nx_3d * ny_3d * nz_3d
+                st.caption(f"Kích thước lưới: {nx_3d} × {ny_3d} × {nz_3d} = {n_grid_3d:,} nút nội suy.")
+
+                if st.button("▶️ Dựng thể tích Kriging 3D", type="primary", key="run_kriging_3d"):
+                    try:
+                        tr_3d_display = gc.Transformer(tname, values_3d_raw)
+                        with st.spinner("Đang tính Ordinary Kriging trên lưới XYZ…"):
+                            gx3, gy3, gz3, est_tr3, var_tr3 = run_kriging_3d(
+                                xyz_3d, tr_3d_display.y, model_3d,
+                                tuple(float(v) for v in p_h),
+                                nx_3d, ny_3d, nz_3d, neighbors_3d,
+                                az_3d, h_ratio_3d, vertical_ratio,
+                            )
+                            est_orig3 = tr_3d_display.inverse(
+                                est_tr3, var_tr3 if tname == "log" else None
+                            )
+                        st.session_state["krig3d"] = {
+                            "gx": gx3, "gy": gy3, "gz": gz3,
+                            "E": est_orig3, "V": var_tr3,
+                            "model": model_3d, "a_h": a_h, "a_v": a_v,
+                            "azimuth": az_3d, "h_ratio": h_ratio_3d,
+                            "v_ratio": vertical_ratio,
+                        }
+                        st.success("Đã hoàn thành nội suy thể tích Kriging 3D.")
+                    except Exception as exc:
+                        st.error(f"Không thể dựng lưới Kriging 3D: {exc}")
+
+                if "krig3d" in st.session_state:
+                    k3 = st.session_state["krig3d"]
+                    gx3, gy3, gz3 = k3["gx"], k3["gy"], k3["gz"]
+                    est3 = np.asarray(k3["E"], dtype=float)
+                    std3 = np.sqrt(np.maximum(np.asarray(k3["V"], dtype=float), 0.0))
+                    XX3, YY3, ZZ3 = np.meshgrid(gx3, gy3, gz3, indexing="xy")
+                    valid3 = np.isfinite(est3)
+                    if not valid3.any():
+                        st.error("Lưới Kriging 3D không có giá trị hữu hạn để hiển thị.")
+                    else:
+                        lo3 = float(np.nanpercentile(est3, 10))
+                        hi3 = float(np.nanpercentile(est3, 95))
+                        if hi3 <= lo3:
+                            hi3 = float(np.nanmax(est3)) + 1e-9
+                        render_mode = st.radio(
+                            "Kiểu dựng thể tích", ["Volume 3D", "Isosurfaces"],
+                            horizontal=True, key="krig3d_render_mode",
+                        )
+                        fig_vol3 = go.Figure()
+                        common3 = dict(
+                            x=XX3.ravel(), y=YY3.ravel(), z=ZZ3.ravel(),
+                            value=est3.ravel(), isomin=lo3, isomax=hi3,
+                            colorscale="Viridis", colorbar=dict(title=vcol),
+                            caps=dict(x_show=False, y_show=False, z_show=False),
+                        )
+                        if render_mode == "Volume 3D":
+                            fig_vol3.add_trace(go.Volume(
+                                **common3, opacity=0.12, surface_count=18,
+                                name=f"Kriging 3D – {vcol}",
+                            ))
+                        else:
+                            fig_vol3.add_trace(go.Isosurface(
+                                **common3, opacity=0.55, surface_count=6,
+                                name=f"Isosurface – {vcol}",
+                            ))
+                        fig_vol3.add_trace(go.Scatter3d(
+                            x=xyz_3d[:, 0], y=xyz_3d[:, 1], z=xyz_3d[:, 2],
+                            mode="markers", name="Mẫu giếng",
+                            marker=dict(size=3, color="#222222", opacity=0.65),
+                            hovertemplate="X=%{x:.3f}<br>Y=%{y:.3f}<br>Z=%{z:.3f}<extra>Mẫu</extra>",
+                        ))
+                        fig_vol3.update_layout(
+                            title=f"Thể tích {render_mode} – Ordinary Kriging ({k3['model']})",
+                            height=720,
+                            scene=dict(
+                                xaxis_title=xcol, yaxis_title=ycol,
+                                zaxis=dict(title=z_name, autorange="reversed" if reverse_depth else True),
+                                aspectmode="data",
+                            ), margin=dict(l=0, r=0, t=60, b=0),
+                        )
+                        st.plotly_chart(fig_vol3, width="stretch", config={"displaylogo": False})
+
+                        st.markdown("#### Lát cắt ngang theo Z")
+                        slice_idx = st.slider(
+                            f"Chọn lớp {z_name}", 0, len(gz3) - 1, len(gz3) // 2,
+                            key="krig3d_slice_idx",
+                        )
+                        fig_slice3 = go.Figure(go.Heatmap(
+                            x=gx3, y=gy3, z=est3[:, :, slice_idx],
+                            colorscale="Viridis", colorbar=dict(title=vcol),
+                        ))
+                        fig_slice3.add_scatter(
+                            x=xyz_3d[:, 0], y=xyz_3d[:, 1], mode="markers",
+                            marker=dict(size=5, color="white", line=dict(width=0.8, color="black")),
+                            name="Vị trí mẫu",
+                        )
+                        fig_slice3.update_layout(
+                            title=f"Lát cắt {z_name} = {gz3[slice_idx]:.4g}",
+                            height=440, xaxis_title=xcol, yaxis_title=ycol,
+                            yaxis=dict(scaleanchor="x"),
+                        )
+                        st.plotly_chart(fig_slice3, width="stretch")
+
+                        grid_df3 = pd.DataFrame({
+                            "X": XX3.ravel(), "Y": YY3.ravel(), z_name: ZZ3.ravel(),
+                            f"{vcol}_OK": est3.ravel(),
+                            "Kriging_Std_Transformed": std3.ravel(),
+                        }).dropna()
+                        st.download_button(
+                            "⬇️ Tải kết quả thể tích Kriging 3D (CSV)",
+                            data=grid_df3.to_csv(index=False).encode("utf-8-sig"),
+                            file_name=f"Kriging_3D_{vcol}.csv", mime="text/csv",
+                        )
+
