@@ -10,6 +10,7 @@ from plotly.subplots import make_subplots
 from scipy import stats
 
 import geostat_core as gc
+import project_ui as pui
 import report_generator as rg
 
 st.set_page_config(page_title="PyGeoStat Pro – Petroleum Geostatistics 3D", layout="wide")
@@ -93,14 +94,24 @@ def run_cv_3d(xyz, values, model, params, neighbors, az, h_ratio, v_ratio):
 # ---------------------------------------------------------------- SIDEBAR: NẠP DỮ LIỆU
 with st.sidebar:
     st.header("1. Dữ liệu đầu vào")
-    up = st.file_uploader(
-        "Upload file (.las / .dat / .csv / .txt / GSLIB / không có đuôi)",
-        type=None,
+    src_mode = st.radio(
+        "Nguồn dữ liệu",
+        ["Một file (LAS / CSV / GSLIB …)", "Dự án nhiều giếng (LAS + Well head + Bản đồ)"],
+        key="src_mode",
     )
-    use_demo = st.checkbox("Dùng dữ liệu demo dầu khí (2D/3D + Địa chấn)", value=(up is None))
+    project_mode = src_mode.startswith("Dự án")
+    up, use_demo = None, False
+    if not project_mode:
+        up = st.file_uploader(
+            "Upload file (.las / .dat / .csv / .txt / GSLIB / không có đuôi)",
+            type=None,
+        )
+        use_demo = st.checkbox("Dùng dữ liệu demo dầu khí (2D/3D + Địa chấn)", value=(up is None))
 
 meta = {"format": "DEMO", "null_val": -999.0, "well_name": "Reservoir Block A"}
-if up is not None:
+if project_mode:
+    raw_df, meta = pui.render_project_loader()
+elif up is not None:
     try:
         raw_df, meta = gc.read_table_with_meta(up.getvalue())
     except Exception as e:

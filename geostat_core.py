@@ -963,7 +963,8 @@ def cross_validation_3d(xyz, values, model, params, neighbors=20,
         "CV RMSE": cv_rmse,
         "CV MAE": float(np.abs(err).mean()),
         "MSDR": float((std_err ** 2).mean()),
-        "CV R²": float(r ** 2),
+        "CV R²": float("nan") if model == "Pure Nugget" else float(r ** 2),
+        "CV NSE": float(1.0 - np.sum(err ** 2) / max(np.sum((values - values.mean()) ** 2), 1e-300)),
         "CV RMSE Pure Nugget": pn_rmse,
         "CV Skill vs Pure Nugget (%)": float(skill),
     }
@@ -1017,7 +1018,8 @@ def cross_validation(xy, z, model, params, neighbors=None, azimuth_deg=0.0, anis
         "CV RMSE": float(np.sqrt((err ** 2).mean())),
         "CV MAE": float(np.abs(err).mean()),
         "MSDR": float((std_err ** 2).mean()),
-        "CV R²": float(r ** 2),
+        "CV R²": float("nan") if model == "Pure Nugget" else float(r ** 2),
+        "CV NSE": float(1.0 - np.sum(err ** 2) / max(np.sum((z - z.mean()) ** 2), 1e-300)),
     }
     return pred, np.maximum(var, 0.0), metrics
 
