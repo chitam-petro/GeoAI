@@ -124,6 +124,13 @@ class TestProjectLoader(unittest.TestCase):
         inz = S[S.Zone_id > 0]
         self.assertTrue(((inz["Z_rel"] >= 0) & (inz["Z_rel"] <= 1)).all())
 
+    def test_empty_summary_keeps_columns(self):
+        """Lỗi KeyError 'Zone' trước đây: bảng rỗng không có cột -> phải trả DataFrame rỗng nhưng đủ cột."""
+        S = pl.build_samples(self.proj, ["W1", "W2"], "FaciesLog", sand_codes=[2])
+        Z = pl.build_zone_summary(self.proj, S, "FaciesLog", min_cover=0.6, min_thick=500.0)
+        self.assertTrue(Z.empty)
+        self.assertIn("Zone", Z.columns)
+
     def test_qc_flags_outside_map_wells(self):
         # thêm giếng ngoài vùng phủ bằng cách sửa toạ độ tạm thời
         proj = self.proj

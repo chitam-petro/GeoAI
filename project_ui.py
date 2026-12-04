@@ -27,7 +27,14 @@ def _build_table(sig, _proj, wells, facies_col, sand_codes, level, zone_sel, min
     S = pl.build_samples(_proj, list(wells), facies_col, sand_codes)
     if level == LEVEL_2D:
         Z = pl.build_zone_summary(_proj, S, facies_col, min_cover, min_thick)
+        if Z.empty:
+            raise ValueError("Không có giếng nào đủ dữ liệu trong các lớp. Kiểm tra: (1) giếng đã chọn có nằm trong "
+                             "vùng phủ bản đồ không (xem tab QC giếng); (2) 'Độ phủ log tối thiểu' và 'Độ dày lớp "
+                             "tối thiểu' có đặt quá cao không.")
+        have = sorted(Z["Zone"].unique())
         Z = Z[Z["Zone"] == zone_sel].reset_index(drop=True)
+        if Z.empty:
+            raise ValueError(f"Lớp '{zone_sel}' không có giếng nào thoả điều kiện lọc. Lớp đang có dữ liệu: {', '.join(have)}.")
         first = [c for c in ("X", "Y", "NTG") if c in Z.columns]
         pf = [c for c in Z.columns if c.startswith("P_facies_")]
         rest = [c for c in Z.columns if c not in first + pf and c not in ("Well", "Zone")]
@@ -110,6 +117,12 @@ def render_project_loader():
         if not wells:
             st.error("Chọn ít nhất 1 giếng.")
             st.stop()
+        outside = qc.loc[qc["Well"].isin(wells) & qc["Cảnh báo"].str.contains("ngoài vùng phủ"), "Well"].tolist()
+        if outside:
+            if len(outside) == len(wells):
+                st.error("Tất cả giếng đã chọn nằm ngoài vùng phủ bản đồ nên không chia được lớp. Hãy chọn thêm giếng khác.")
+                st.stop()
+            st.warning(f"Giếng ngoài vùng phủ bản đồ (sẽ không có lớp): {', '.join(outside)}")
         facies_col = None
         sand_codes = []
         if disc:
@@ -145,6 +158,15 @@ def render_project_loader():
     except Exception as e:
         st.error(f"Không tạo được bảng dữ liệu: {e}")
         st.stop()
+    # cột hằng số (ví dụ NTG = 1 khi tick tất cả mã là cát) làm variogram = 0 ở mọi lag
+    const = [c for c in raw_df.columns if c not in ("X", "Y") and raw_df[c].nunique(dropna=True) <= 1]
+    if const:
+        raw_df = raw_df.drop(columns=const)
+        shown = [c for c in const if not c.startswith(("Zone_", "Coverage"))]
+        if shown:
+            st.sidebar.warning("Đã bỏ cột không đổi (variance = 0, không thể làm variogram): " + ", ".join(shown)
+                               + (". NTG không đổi thường do tick TẤT CẢ hoặc KHÔNG mã nào là cát; "
+                                  "hãy chọn một nhóm mã cát hợp lý." if "NTG" in shown or "SAND" in shown else "."))
     if level == LEVEL_3D and len(raw_df) > MAX_3D_POINTS:
         st_new = max(step, 0.1)
         for _ in range(12):

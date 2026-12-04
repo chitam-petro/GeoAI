@@ -452,7 +452,7 @@ def build_zone_summary(proj, S, facies_col=None, min_cover=0.6, min_thick=0.5):
             if th < min_thick or len(gg) == 0:
                 continue
             cover = min(len(gg) * step / th, 1.0)
-            if cover < min_cover:
+            if cover < min_cover - 0.01:  # dung sai 1%: độ phủ thực tế thường 0.997–0.999 chứ không đúng 1.0
                 continue
             r = {"Well": w, "X": gg["X"].iloc[0], "Y": gg["Y"].iloc[0], "Zone_id": k,
                  "Zone": proj.zone_names.get(k, str(k)), "Z_mid": 0.5 * (top + base),
@@ -464,7 +464,8 @@ def build_zone_summary(proj, S, facies_col=None, min_cover=0.6, min_thick=0.5):
             for c in cont:
                 r[f"{safe_name(c)}_mean"] = float(gg[c].mean())
             rows.append(r)
-    return pd.DataFrame(rows)
+    cols = ["Well", "X", "Y", "Zone_id", "Zone", "Z_mid", "Thickness", "N_samples", "Coverage"]
+    return pd.DataFrame(rows) if rows else pd.DataFrame(columns=cols)
 
 
 def numeric_table(df):
