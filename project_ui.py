@@ -18,11 +18,39 @@ except Exception as _fm_err:  # noqa: BLE001
     f3 = vmod = None
     _FM_ERR = str(_fm_err)
 
-try:  # module hiển thị 3D là tuỳ chọn: thiếu file này thì chỉ tắt 2 tab 3D, không làm sập app
-    import viz3d
-except Exception as _viz_err:  # noqa: BLE001
-    viz3d = None
-    _VIZ_ERR = str(_viz_err)
+import importlib
+
+# Các module hiển thị/mô hình là TUỲ CHỌN và được nạp lười: nếu thiếu file thì chỉ tắt phần tương ứng, và tự thử nạp
+# lại ở lần chạy sau (không cần khởi động lại app sau khi bổ sung file).
+viz3d = f3 = vmod = None
+_VIZ_ERR = _FM_ERR = ""
+
+
+def _refresh_modules():
+    global viz3d, f3, vmod, _VIZ_ERR, _FM_ERR
+    if viz3d is None:
+        try:
+            viz3d = importlib.import_module("viz3d")
+            _VIZ_ERR = ""
+        except Exception as e:  # noqa: BLE001
+            _VIZ_ERR = f"{type(e).__name__}: {e}"
+    if f3 is None or vmod is None:
+        try:
+            f3 = importlib.import_module("facies3d")
+            vmod = importlib.import_module("viz_model")
+            _FM_ERR = ""
+        except Exception as e:  # noqa: BLE001
+            f3 = vmod = None
+            _FM_ERR = f"{type(e).__name__}: {e}"
+
+
+def _files_here():
+    try:
+        d = os.path.dirname(os.path.abspath(__file__))
+        return ", ".join(sorted(f for f in os.listdir(d) if f.endswith(".py")))
+    except Exception:  # noqa: BLE001
+        return "(không liệt kê được)"
+
 
 LEVEL_2D = "Tóm tắt theo giếng & lớp (2D / KED)"
 LEVEL_3D = "Mẫu log theo độ sâu (3D)"
@@ -125,6 +153,7 @@ def _map_preview(proj, qc, used, surf_name):
 
 
 def render_project_loader():
+    _refresh_modules()
     with st.sidebar:
         sig, srcs = _sources_ui()
     if srcs is None:
@@ -278,7 +307,7 @@ def _viz_tabs(proj, wells, facies_col, t3d, tsec):
         for t in (t3d, tsec):
             with t:
                 st.warning(f"Chưa dùng được phần hiển thị 3D vì thiếu/lỗi file viz3d.py ({_VIZ_ERR}). "
-                           "Hãy chép viz3d.py vào cùng thư mục với app.py rồi chạy lại.")
+                           f"Các file .py hiện có cạnh app.py: {_files_here()}. Hãy chép viz3d.py vào cùng thư mục với app.py.")
         return None
     if not facies_col:
         with t3d:
@@ -337,7 +366,9 @@ def _cached(key, params, fn):
 def _model_tab(proj, wells, facies_col, mapping, sand_codes, tab):
     with tab:
         if f3 is None or vmod is None:
-            st.warning(f"Chưa dùng được mô hình facies 3D vì thiếu/lỗi facies3d.py hoặc viz_model.py ({_FM_ERR}).")
+            st.warning(f"Chưa dùng được mô hình facies 3D vì thiếu/lỗi facies3d.py hoặc viz_model.py ({_FM_ERR}). "
+                       f"Các file .py hiện có cạnh app.py: {_files_here()}. Hãy đưa facies3d.py và viz_model.py lên "
+                       "CÙNG thư mục với app.py (thư mục gốc của repo); app tự thử nạp lại ở lần chạy sau.")
             return
         st.markdown(
             "**Mô hình facies 3D bám theo địa tầng.** Mỗi lớp được chia thành các layer tỉ lệ giữa hai mặt, nên cột địa "
