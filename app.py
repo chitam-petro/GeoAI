@@ -10,7 +10,11 @@ from plotly.subplots import make_subplots
 from scipy import stats
 
 import geostat_core as gc
-import project_ui as pui
+try:  # chế độ 'Dự án nhiều giếng' là tuỳ chọn: thiếu module thì chế độ cũ vẫn chạy bình thường
+    import project_ui as pui
+    _PUI_ERR = None
+except Exception as _e:  # noqa: BLE001
+    pui, _PUI_ERR = None, f"{type(_e).__name__}: {_e}"
 import report_generator as rg
 
 st.set_page_config(page_title="PyGeoStat Pro – Petroleum Geostatistics 3D", layout="wide")
@@ -110,6 +114,11 @@ with st.sidebar:
 
 meta = {"format": "DEMO", "null_val": -999.0, "well_name": "Reservoir Block A"}
 if project_mode:
+    if pui is None:
+        st.error("Chưa dùng được chế độ 'Dự án nhiều giếng' vì không nạp được module: " + str(_PUI_ERR)
+                 + ". Hãy chép đủ project_loader.py, project_ui.py, viz3d.py vào cùng thư mục với app.py "
+                   "(chạy `python check_install.py` để xem file nào thiếu).")
+        st.stop()
     raw_df, meta = pui.render_project_loader()
 elif up is not None:
     try:
